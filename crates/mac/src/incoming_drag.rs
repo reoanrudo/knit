@@ -588,7 +588,8 @@ pub unsafe extern "C" fn poll(_this: ID, _sel: SEL, _timer: ID) {
         send_msg(&Msg::DragCancel { id });
         return;
     };
-    if !crate::tap::return_from_peer(position) {
+    // 掴みドラッグの越境は押し抜け距離を持たない(境界で押したまま待って越える)
+    if !crate::tap::return_from_peer(position, 0.0) {
         delete_received(paths);
         cancel(id);
         send_msg(&Msg::DragCancel { id });

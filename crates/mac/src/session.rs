@@ -176,7 +176,9 @@ pub(crate) fn session_receive_loop(reader: &mut std::io::BufReader<secure::Reade
                             if !WIN_MODE.load(Ordering::Relaxed) {
                                 continue;
                             }
-                            if crate::tap::return_from_peer(ny) {
+                            // carry 0: Windows 側が端に到達したと知らせに来る経路は、
+                            // 押し抜いた距離を測れない(測るのは Mac 側の abs 経路だけ)
+                            if crate::tap::return_from_peer(ny, 0.0) {
                                 eprintln!("[mode] MAC (return)");
                             }
                         }
