@@ -1123,6 +1123,14 @@ fn discover_probe(
             {
                 break
             }
+            // 閉じたポートへ送った後の recv には、Windows が ICMP 到達不能を
+            // WSAECONNRESET、Linux が ECONNREFUSED として返す。応答しない相手が
+            // 1 台いただけで探索全体を失敗させない(他の応答者は拾い続ける)
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+                ) => {}
             Err(e) => return Err(e),
         }
     }
@@ -1326,7 +1334,9 @@ mod tests {
     }
     #[test]
     fn pairing_success_is_single_use_and_discovery_exposes_no_secret() {
-        let (i, addr, registry) = invitation(Duration::from_secs(10));
+        // 探索は受信完了で抜けるが、届かない場合の待ちが招待の寿命を
+        // 超えないよう余裕を持たせる(10 秒だと期限切れと競合する)
+        let (i, addr, registry) = invitation(Duration::from_secs(30));
         // 確認ポートは招待と同じポートに向ける(本番の discover が pairing::PORT
         // を向くのと同じ構成。ビーコンと TCP 待ち受けが同一ポートで揃う)
         let found = discover_until(addr, addr.port(), 1, Duration::from_secs(10)).unwrap();
