@@ -1123,6 +1123,14 @@ fn discover_probe(
             {
                 break
             }
+            // 閉じたポートへ送った後の recv には、Windows が ICMP 到達不能を
+            // WSAECONNRESET、Linux が ECONNREFUSED として返す。応答しない相手が
+            // 1 台いただけで探索全体を失敗させない(他の応答者は拾い続ける)
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+                ) => {}
             Err(e) => return Err(e),
         }
     }
@@ -1223,7 +1231,7 @@ mod tests {
         // 本物: 招待(TCP+UDP が同ポート)を立てると同じ探索で候補に載る
         let (invitation, real_addr, _token) = invitation(Duration::from_secs(30));
         let found =
-            discover_probe(real_addr, Duration::from_millis(600), real_addr.port()).unwrap();
+            discover_until(real_addr, real_addr.port(), 1, Duration::from_secs(10)).unwrap();
         assert_eq!(found.len(), 1, "待ち受けを持つ応答者は候補へ出る");
         assert_eq!(found[0].address, real_addr);
         assert_eq!(found[0].name, beacon_name());
@@ -1291,6 +1299,29 @@ mod tests {
         }
         panic!("テスト用ポートを確保できません(15回試行): {last:?}");
     }
+
+    /// ビーコンが届くまで短い探索を繰り返す。固定の待ち時間(150ms など)で
+    /// 打ち切ると、全テストを並列に走らせてマシンが混んでいるときに応答を
+    /// 取りこぼして落ちる。**待ち時間を伸ばすのではなく、受信完了で抜ける**
+    /// 形にして、届かなかった場合だけ deadline で打ち切る(呼び出し側の
+    /// アサートが「何も届かなかった」として失敗する)。
+    fn discover_until(
+        target: SocketAddr,
+        probe_port: u16,
+        want: usize,
+        deadline: Duration,
+    ) -> io::Result<Vec<Candidate>> {
+        let end = Instant::now() + deadline;
+        loop {
+            // 1 回ごとに ASK を送り直す(取りこぼしの再試行を兼ねる)
+            let found = discover_probe(target, Duration::from_millis(250), probe_port)?;
+            if found.len() >= want || Instant::now() >= end {
+                return Ok(found);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn code_and_frame_validation() {
         assert_eq!(parse_code("123 456").unwrap(), "123456");
@@ -1303,10 +1334,12 @@ mod tests {
     }
     #[test]
     fn pairing_success_is_single_use_and_discovery_exposes_no_secret() {
-        let (i, addr, registry) = invitation(Duration::from_secs(10));
+        // 探索は受信完了で抜けるが、届かない場合の待ちが招待の寿命を
+        // 超えないよう余裕を持たせる(10 秒だと期限切れと競合する)
+        let (i, addr, registry) = invitation(Duration::from_secs(30));
         // 確認ポートは招待と同じポートに向ける(本番の discover が pairing::PORT
         // を向くのと同じ構成。ビーコンと TCP 待ち受けが同一ポートで揃う)
-        let found = discover_probe(addr, Duration::from_millis(150), addr.port()).unwrap();
+        let found = discover_until(addr, addr.port(), 1, Duration::from_secs(10)).unwrap();
         assert_eq!(found.len(), 1);
         // ビーコンは端末名ではなく匿名ラベルで応答する(LAN 全体に見えるため)
         assert_eq!(found[0].name, beacon_name());
@@ -1326,7 +1359,7 @@ mod tests {
         assert_eq!(tokens.len(), 1, "登録で台帳に1台載る");
         assert_eq!(received, tokens[0].1);
         // 登録後のビーコンにも鍵材料は出ない(表示は匿名ラベルのまま)
-        let after = discover_probe(addr, Duration::from_millis(150), addr.port()).unwrap();
+        let after = discover_until(addr, addr.port(), 1, Duration::from_secs(10)).unwrap();
         let beacon2 = serde_json::to_string(&after).unwrap();
         assert!(
             !beacon2.contains(&tokens[0].1),
