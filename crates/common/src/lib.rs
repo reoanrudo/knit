@@ -1,4 +1,5 @@
 pub mod clipclock;
+pub mod clipplan;
 pub mod clock;
 pub mod credentials;
 pub mod persist;

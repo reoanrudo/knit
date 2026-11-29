@@ -1,8 +1,9 @@
-use crate::DragQueryFileW;
 use crate::state::WTX;
 use crate::tray;
-use crate::xfer::{BULK_LINK, files_key, send_files_to_mac};
+use crate::xfer::{files_key, send_files_to_mac, BULK_LINK};
+use crate::DragQueryFileW;
 use knit_common::bulk;
+use knit_common::clipplan::{guarded_clipboard_sync, ClipOutcome, ClipPlan, ClipRead};
 use knit_common::proto::{encode, Msg};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -47,7 +48,8 @@ pub(crate) static CLIP_SHARE_W: AtomicBool = AtomicBool::new(true);
 /// Mac へファイルを送らない(届けても捨てられるだけのため)
 pub(crate) static FILES_SHARE_W: AtomicBool = AtomicBool::new(true);
 /// 最後に Mac と同期したクリップボードのシーケンス番号
-pub(crate) static LAST_SYNC_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) static LAST_SYNC_SEQ: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
 // ---------- クリップボード履歴(Universal Clipboard History) ----------
 /// 送信・受信したテキストの履歴。トレイメニューから選んで復元できる。
@@ -238,7 +240,11 @@ pub fn history_restore_by_id(id: u64) {
         if missing > 0 {
             tray::notify(
                 "Knit",
-                &format!("履歴のファイル {}/{} 件を復元しました(残り {missing} 件は移動・削除済み)", paths.len(), total),
+                &format!(
+                    "履歴のファイル {}/{} 件を復元しました(残り {missing} 件は移動・削除済み)",
+                    paths.len(),
+                    total
+                ),
             );
         }
         if clipboard_write_files(&paths) {
@@ -307,9 +313,7 @@ fn smart_secret_notify() {
 static BIG_TEXT_NOTIFY: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 fn big_text_notify(text: &str) {
     let due = {
-        let mut g = BIG_TEXT_NOTIFY
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut g = BIG_TEXT_NOTIFY.lock().unwrap_or_else(|e| e.into_inner());
         let ok = g
             .map(|t| t.elapsed() >= Duration::from_secs(60))
             .unwrap_or(true);
@@ -323,10 +327,7 @@ fn big_text_notify(text: &str) {
             "[clip] win->mac テキストが大きすぎます({} bytes > 上限 1MB)",
             text.len()
         );
-        tray::notify(
-            "Knit",
-            &knit_common::history::too_large_clip_message(text),
-        );
+        tray::notify("Knit", &knit_common::history::too_large_clip_message(text));
     }
 }
 
@@ -359,7 +360,9 @@ fn clipboard_is_excluded() -> bool {
 /// Mac へ制御が戻る時に Windows のクリップボードを渡す(Deskflow と同じ「画面を
 /// 離れる時に同期」方式)。旧方式は 200ms ごとに本文と画像全体を読み、画像は毎回
 /// base64 化して比較していた(常時の CPU・メモリ負荷。レビュー D-F1)。
-/// シーケンス番号が変わっていない限りクリップボードを開きもしない
+/// シーケンス番号が変わっていない限りクリップボードを開きもしない。
+/// 他プロセスが開いていて読めなかった場合は欠落と区別し、同期済みの印を戻して
+/// 次の同期で再試行する(消費すると次の切替でも再送できない)
 pub(crate) fn sync_clipboard_to_mac() {
     if !CLIP_SHARE_W.load(Ordering::Relaxed) || !knit_common::share::allow_clip() {
         return;
@@ -373,67 +376,112 @@ pub(crate) fn sync_clipboard_to_mac() {
         return;
     };
     std::thread::spawn(move || {
-        if clipboard_is_excluded() {
-            println!("[clip] 秘匿指定のコピー(パスワード等)のため送りません");
-            return;
-        }
-        if let Some(text) = clipboard_read_text() {
-            let echo = LAST_RECV_CLIP
-                .lock()
-                .map(|g| g.as_deref() == Some(text.as_str()))
-                .unwrap_or(false);
-            if !text.is_empty() && text.len() <= CLIP_MAX_CHARS && !echo {
-                // 実験的ガード: ローカル ollaya が動いていれば機密テキストを検査する。
-                // 無し・失敗は None=現行どおり送る。判定はこの同期スレッド内で完結
-                if knit_common::smartguard::looks_secret(&text) == Some(true) {
-                    println!("[clip] smartguard: 機密の可能性が高いため Mac へ送りません");
-                    smart_secret_notify();
-                    return;
-                }
-                println!("[clip] win->mac {} bytes", text.len());
-                history_push(&text, "Windows");
-                let ts = knit_common::clipclock::device_state().lock().unwrap_or_else(|e| e.into_inner())
-                    .local_copy(knit_common::clipclock::wall_ms());
-                let _ = tx.send(encode(&Msg::Clip { text, ts: Some(ts) }));
-            } else if !text.is_empty() && text.len() > CLIP_MAX_CHARS {
-                // 1MB 超のテキストは Mac へ送れない。黙って落とすと「コピーしたのに
-                // 貼り付けられない」状態になるため、サイズ・文字数を伝える
-                big_text_notify(&text);
-            }
-            return;
-        }
-        if let Some(dib) = clipboard_read_dib() {
-            // 画像の前にファイル参照(CF_HDROP)を確認する: 画像とファイル参照の
-            // 両形式を載せるコピー(Office 系等)で、Mac 側(text → files → image)
-            // と同じものが同期されるように優先度を揃える
-            if let Some(files) = clipboard_read_files() {
-                send_files_or_note(&files);
-                return;
-            }
-            if dib.len() <= bulk::MAX_IMAGE {
-                if crate::xfer::tx_busy() {
-                    // ファイル転送中に画像を送ると、bulk の送信口(転送が終わるまで
-                    // ロックを保持)を待ってこのスレッドが留まり、転送完了後に古い
-                    // 画像が上書いてしまう。Mac 側と同じ Busy 扱いで今回はスキップし、
-                    // 同期済みの印を戻して次の同期(シーケンス変化)で再送する
-                    LAST_SYNC_SEQ
-                        .compare_exchange(seq, prev_seq, Ordering::Relaxed, Ordering::Relaxed)
-                        .ok();
-                    println!("[clip] 他の転送中のため画像同期を保留します(次の同期で再試行します)");
-                    return;
-                }
-                match BULK_LINK.send(|w| bulk::send_image(w, &dib)) {
-                    Ok(()) => {
-                        println!("[clip] win->mac image {}KB", dib.len() / 1024);
-                        history_push_image(&dib, "Windows");
+        // 世代確認(秘匿判定の直前 → 読み取り完了の直後の 2 点)→ 秘匿指定 →
+        // 読み取り計画の順序と、不一致時に読んだ内容を 1 バイトも使わない保証は
+        // knit_common::clipplan::guarded_clipboard_sync に集約されている。
+        // 呼び出し側で個別の検査を並べない(順序の保証をここに複製しない)。
+        // 読み取りの優先度と、占有中(OpenClipboard 失敗)と欠落(対応形式が無い)
+        // の区別も同じく clipplan へ。占有中は欠落と違って seq を消費できない
+        // ため、下の Retry・破棄の処理で印を戻す
+        let outcome = guarded_clipboard_sync(
+            seq,
+            clipboard_seq,
+            clipboard_is_excluded,
+            clipboard_read_text,
+            clipboard_read_dib,
+            clipboard_read_files,
+        );
+        match outcome {
+            ClipOutcome::Plan(plan) => match plan {
+                ClipPlan::Text(text) => {
+                    let echo = LAST_RECV_CLIP
+                        .lock()
+                        .map(|g| g.as_deref() == Some(text.as_str()))
+                        .unwrap_or(false);
+                    if !text.is_empty() && text.len() <= CLIP_MAX_CHARS && !echo {
+                        // 実験的ガード: ローカル ollaya が動いていれば機密テキストを検査する。
+                        // 無し・失敗は None=現行どおり送る。判定はこの同期スレッド内で完結
+                        if knit_common::smartguard::looks_secret(&text) == Some(true) {
+                            println!("[clip] smartguard: 機密の可能性が高いため Mac へ送りません");
+                            smart_secret_notify();
+                            return;
+                        }
+                        println!("[clip] win->mac {} bytes", text.len());
+                        history_push(&text, "Windows");
+                        let ts = knit_common::clipclock::device_state()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .local_copy(knit_common::clipclock::wall_ms());
+                        let _ = tx.send(encode(&Msg::Clip { text, ts: Some(ts) }));
+                    } else if !text.is_empty() && text.len() > CLIP_MAX_CHARS {
+                        // 1MB 超のテキストは Mac へ送れない。黙って落とすと「コピーしたのに
+                        // 貼り付けられない」状態になるため、サイズ・文字数を伝える
+                        big_text_notify(&text);
                     }
-                    Err(e) => println!("[clip] win->mac image 送信失敗: {e}"),
+                }
+                ClipPlan::Image(dib) => {
+                    if dib.len() <= bulk::MAX_IMAGE {
+                        if crate::xfer::tx_busy() {
+                            // ファイル転送中に画像を送ると、bulk の送信口(転送が終わるまで
+                            // ロックを保持)を待ってこのスレッドが留まり、転送完了後に古い
+                            // 画像が上書いてしまう。Mac 側と同じ Busy 扱いで今回はスキップし、
+                            // 同期済みの印を戻して次の同期(シーケンス変化)で再送する
+                            LAST_SYNC_SEQ
+                                .compare_exchange(
+                                    seq,
+                                    prev_seq,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                )
+                                .ok();
+                            println!("[clip] 他の転送中のため画像同期を保留します(次の同期で再試行します)");
+                            return;
+                        }
+                        match BULK_LINK.send(|w| bulk::send_image(w, &dib)) {
+                            Ok(()) => {
+                                println!("[clip] win->mac image {}KB", dib.len() / 1024);
+                                history_push_image(&dib, "Windows");
+                            }
+                            Err(e) => println!("[clip] win->mac image 送信失敗: {e}"),
+                        }
+                    }
+                }
+                ClipPlan::Files(files) => send_files_or_note(&files),
+                ClipPlan::Retry => {
+                    // OpenClipboard が他プロセスの占有で失敗した(パスワードマネージャ等が
+                    // 数秒掴む実測あり)。欠落と違い seq を消費すると次の切替でも再試行
+                    // できないため、tx_busy と同じく印を戻す。競合で新しい seq が既に
+                    // 入っている場合は上書きしない
+                    if LAST_SYNC_SEQ
+                        .compare_exchange(seq, prev_seq, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        println!("[clip] クリップボードが他プロセス占有中のため読めません(次の同期で再試行します)");
+                    }
+                }
+                ClipPlan::None => {}
+            },
+            ClipOutcome::Excluded => {
+                println!("[clip] 秘匿指定のコピー(パスワード等)のため送りません");
+            }
+            ClipOutcome::DiscardBeforeRead => {
+                // 占有中 Retry と同じ CAS 方式で印を戻し、次の同期で再試行する
+                if LAST_SYNC_SEQ
+                    .compare_exchange(seq, prev_seq, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    println!("[clip] 確認前にクリップボードが更新されたため破棄します(次の同期で再試行します)");
                 }
             }
-            return;
-        }
-        if let Some(files) = clipboard_read_files() {
-            send_files_or_note(&files);
+            ClipOutcome::DiscardAfterRead => {
+                // 読めたテキスト・画像・ファイルを絶対に使わず破棄する
+                if LAST_SYNC_SEQ
+                    .compare_exchange(seq, prev_seq, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    println!("[clip] 読み取り中にクリップボードが更新されたため破棄します(次の同期で再試行します)");
+                }
+            }
         }
     });
 }
@@ -451,33 +499,36 @@ fn send_files_or_note(files: &[String]) {
     }
     if !FILES_SHARE_W.load(Ordering::Relaxed) {
         println!("[file] 相手側でファイル共有がオフのため送りません");
-        tray::notify("Knit", "相手側の設定でファイルの受け渡しがオフのため、コピーしたファイルは送りませんでした");
+        tray::notify(
+            "Knit",
+            "相手側の設定でファイルの受け渡しがオフのため、コピーしたファイルは送りませんでした",
+        );
         return;
     }
     println!("[file] CF_HDROP: {} files", files.len());
     send_files_to_mac(files);
 }
 
-fn clipboard_read_text() -> Option<String> {
+fn clipboard_read_text() -> ClipRead<String> {
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None; // 他プロセス占有中(次回ポーリングで再試行)
+            return ClipRead::Busy; // 他プロセス占有中(欠落と区別し次の同期で再試行)
         }
         let h = GetClipboardData(CF_UNICODETEXT);
         let mut locked = false;
         let out = if h.is_null() {
-            None // テキスト形式ではない(画像等)
+            ClipRead::Missing // テキスト形式ではない(画像等)
         } else {
             let p = GlobalLock(h) as *const u16;
             if p.is_null() {
-                None
+                ClipRead::Missing
             } else {
                 locked = true;
                 let mut len = 0usize;
                 while *p.add(len) != 0 && len < CLIP_MAX_CHARS {
                     len += 1;
                 }
-                Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
+                ClipRead::Got(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
             }
         };
         if locked {
@@ -489,21 +540,21 @@ fn clipboard_read_text() -> Option<String> {
 }
 
 /// クリップボードから画像(CF_DIB)の生バイトを読む(Windows→Mac 画像同期用)
-fn clipboard_read_dib() -> Option<Vec<u8>> {
+fn clipboard_read_dib() -> ClipRead<Vec<u8>> {
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
+            return ClipRead::Busy; // 他プロセス占有中(欠落と区別し次の同期で再試行)
         }
         let h = GetClipboardData(CF_DIB);
         let out = if h.is_null() {
-            None
+            ClipRead::Missing
         } else {
             let size = GlobalSize(h);
             let p = GlobalLock(h) as *const u8;
             if p.is_null() || size == 0 {
-                None
+                ClipRead::Missing
             } else {
-                Some(std::slice::from_raw_parts(p, size).to_vec())
+                ClipRead::Got(std::slice::from_raw_parts(p, size).to_vec())
             }
         };
         if !h.is_null() {
@@ -516,7 +567,8 @@ fn clipboard_read_dib() -> Option<Vec<u8>> {
 
 /// 直近の OpenClipboard 失敗の GetLastError(診断用。5=ACCESS_DENIED は
 /// 他プロセスが開いている=「busy clipboard」の正体)
-pub(crate) static CLIP_OPEN_ERR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) static CLIP_OPEN_ERR: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
 pub(crate) fn clipboard_write_text(s: &str) -> bool {
     let mut utf16: Vec<u16> = s.encode_utf16().collect();
@@ -611,12 +663,12 @@ pub(crate) fn clipboard_write_files(paths: &[String]) -> bool {
 
 /// クリップボードからファイル参照(CF_HDROP)のパス群を読む。
 /// エクスプローラーでファイルをコピー(Ctrl+C)した際に載る形式
-fn clipboard_read_files() -> Option<Vec<String>> {
+fn clipboard_read_files() -> ClipRead<Vec<String>> {
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
+            return ClipRead::Busy; // 他プロセス占有中(欠落と区別し次の同期で再試行)
         }
-        let mut out = None;
+        let mut out = ClipRead::Missing;
         let h = GetClipboardData(CF_HDROP);
         if !h.is_null() {
             const COUNT: u32 = 0xFFFF_FFFF; // iFile=-1 で個数問い合わせ
@@ -625,7 +677,9 @@ fn clipboard_read_files() -> Option<Vec<String>> {
                 println!("[clip] CF_HDROP {n} 件のうち先頭 64 件のみ扱います");
                 tray::notify(
                     "Knit",
-                    &format!("一度に同期できるのは 64 件までです({n} 件のうち先頭 64 件のみ送ります)"),
+                    &format!(
+                        "一度に同期できるのは 64 件までです({n} 件のうち先頭 64 件のみ送ります)"
+                    ),
                 );
             }
             let mut v = Vec::new();
@@ -639,7 +693,7 @@ fn clipboard_read_files() -> Option<Vec<String>> {
                 v.push(String::from_utf16_lossy(&buf[..len as usize]));
             }
             if !v.is_empty() {
-                out = Some(v);
+                out = ClipRead::Got(v);
             }
         }
         CloseClipboard();
