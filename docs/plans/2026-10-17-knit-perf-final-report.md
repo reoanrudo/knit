@@ -1,6 +1,6 @@
 # Knit 性能改善ループ 最終報告(2026-10-17)
 
-対象: `~/knit`(Rust / Mac⇄Windows 入力共有)
+対象: `/Users/taguchireo/Documents/八幡平市地域おこし協力隊/05_個人/knit`(Rust / Mac⇄Windows 入力共有)
 計画: `docs/plans/2026-10-17-knit-performance-loop.md`(全23回)・棚卸し: `docs/plans/2026-10-17-knit-perf-inventory.md`
 実行基盤: 自宅PC(RTX 3060 + 4080 SUPER)上のローカルLLMをサブエージェントとして使用(当初 Qwen3.8-27B-Heretic、途中から Mirai S 27B)。**検証(ビルド・テスト・計測の再実行)はすべてリードが実施**。
 

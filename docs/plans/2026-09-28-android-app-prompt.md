@@ -7,7 +7,7 @@ Knit(Mac から Windows・Android タブレットを操作する入力共有ツ�
 Android アプリ(標準モード)を開発してください。
 返答は日本語のです・ます調で。コミット・push は私が指示した時だけ行ってください。
 
-リポジトリ: ~/knit
+リポジトリ: /Users/taguchireo/Documents/八幡平市地域おこし協力隊/05_個人/knit
 最初に読むもの: docs/android-app-vision.md(このアプリの理想の定義。判断に迷ったらここへ戻る)、
 docs/product-definition.md(製品の思想)、docs/android.md(既存の adb 方式)、
 docs/plans/2026-09-28-android-handoff.md、docs/first-connection.md(登録の仕組み)。

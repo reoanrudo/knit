@@ -8,7 +8,7 @@ Android 連携について、残っている問題を整理してください。
 修正に入るのは私が優先順位を決めてからです。
 返答は日本語のです・ます調で。コミット・push は私が指示した時だけ行ってください。
 
-リポジトリ: ~/knit
+リポジトリ: /Users/taguchireo/Documents/八幡平市地域おこし協力隊/05_個人/knit
 最初に読むもの: docs/android.md、docs/plans/2026-09-28-android-handoff.md、
 docs/product-definition.md(製品の思想。特に「端末ごとに利用できる機能」「未対応・権限不足・
 停止中・通信断を同じ表示にまとめない」)。

@@ -13,13 +13,18 @@ mod conn;
 mod diag;
 mod doctor;
 mod dragdrop;
+mod extend;
+mod extend_math;
 mod helper;
 mod input;
 mod inputdesk;
+mod power;
 mod session;
 mod state;
 mod tray;
 mod updater;
+// 設定画面(WebView2)。ui/app.html を表示する
+mod webui;
 mod xfer;
 
 use knit_common::bulk;
@@ -434,6 +439,8 @@ fn main() {
             }
         }
     };
+    // 早期 return はここまで。常駐に入る前に電力スロットリング解除と優先度の引き上げ(失敗は続行)
+    power::tune_at_startup();
     // 版18: 期限切れ(7日)の再開用部分ファイルを起動時に掃除する
     let purged = knit_common::files::purge_expired_partials(&receive_dir(), 7 * 24 * 3600);
     if purged > 0 {
@@ -487,6 +494,7 @@ fn main() {
 
     // タスクトレイ常駐(状態表示・バルーン通知・終了)。失敗しても本体は継続
     tray::start();
+    extend::start(token.clone(), port);
     // 同名衝突の扱い(既定 rename)。preferences::restore が保存値(初回保存以降は
     // 必ず collision キーを持つ)を当てた**後**に読むことで環境変数を優先する
     // (KNIT_ROLE と同じ扱い。.env も見る)

@@ -58,11 +58,12 @@ Windows のコード署名(SmartScreen 対応)には別途証明書の購入と 
 
 ## 4. Windows へのインストール
 
-1. `win-dist/` 一式(knit-win.exe・app.ico・install.bat・run_knit.bat・run_knit.vbs・.env)を
-   `C:\Users\<user>\knit` へコピー
+1. `win-dist/` 一式(knit-win.exe・WebView2Loader.dll・app.ico・install.bat・run_knit.bat・run_knit.vbs・.env)を
+   `C:\Users\<user>\knit` へコピー(WebView2Loader.dll は設定画面の表示に必要)
 2. install.bat を**管理者として実行**(スタートアップ登録のため。以降の起動に管理者権限は不要)
-3. **タスクトレイ(通知領域)にアイコンが常駐する**。左クリックでステータスウィンドウ
-   (状態/ビルド/音声の表示と「ログを開く」「音声 ON/OFF」「終了」)、右クリックでメニュー
+3. **タスクトレイ(通知領域)にアイコンが常駐する**。右クリックの「設定を開く…」で
+   設定画面(Mac と同じ `ui/app.html` を WebView2 で表示)が開く。表示には Microsoft Edge
+   WebView2 ランタイムを使う(Windows 11 と更新済みの Windows 10 には同梱)
 
 - ログオン時に自動起動(schtasks `knit` / ONLOGON)
 - **自動復帰ウォッチ**(schtasks `knit_watch` / 毎分): 何らかの理由で落ちても
@@ -70,7 +71,7 @@ Windows のコード署名(SmartScreen 対応)には別途証明書の購入と 
 - **コンソール/ターミナル不要**: GUI サブシステム化済みで、exe を直接ダブルクリック
   しても動く。**ターミナル/cmd/Windows Terminal から起動した場合も、exe は起動直後に
   コンソールから独立したプロセスへ自動置換されるため、ターミナルを閉じても接続は維持される**
-- 接続/切断はバルーン通知で可視化される
+- 接続/切断は通知しない(自動で再接続)。トレイアイコンの状態とログで確認できる
 - ログ: `C:\Users\<user>\knit\knit-win.log`(起動ごとに 1 世代ローテーションして
   knit-win.log.old へ移し、実行中は追記)
 - 新規環境では登録画面が開きます。自動復帰・ログオン用の `--background` 起動では、未登録なら静かに終了します。初回はアプリを直接起動してください。
@@ -182,7 +183,8 @@ Deskflow 系の定番機能。**Mac でファイルを ⌘C → 画面端で切�
 - Mac 側のクリップボード監視がファイル参照(Finder の ⌘C)を検出すると自動送信される
   (`readObjectsForClasses` で file URL を読むため、Finder 以外のアプリの ⌘C でも動く)
 - Windows 側は `Downloads\Knit\` へ保存し、クリップボード(CF_HDROP)へ載せる。
-  エクスプローラで Ctrl+V による貼り付けがそのまま使える。受信はバルーン通知で分かる
+  エクスプローラで Ctrl+V による貼り付けがそのまま使える。受信の完了通知は出ない
+  (履歴とトレイメニューから確認できる)。保存できない項目があったときだけ通知する
 - メニューバー「Windows へファイルを送る…」からファイル選択ダイアログで選んでも送れる
 - 上限: 1ファイル・1回の合計ともに10GiB(10,737,418,240バイト)。正常に完了した転送の容量は次回に持ち越さない。
   クリップボード経由は最大64ファイル。256KiBずつ専用の暗号化経路 TCP 24902 で送信する。

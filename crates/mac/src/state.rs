@@ -104,6 +104,12 @@ pub(crate) static DIAG_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomi
 /// 手動の「アップデートを確認…」メニューはこの設定の影響を受けない。
 /// updater の自動確認ループが毎周回読むため、適用すると次回の確認から反映される
 pub(crate) static UPDATE_CHECK: AtomicBool = AtomicBool::new(true);
+/// Notification categories the user can silence (Settings > Notifications).
+/// Problems (errors, refusals, things that need action) are always shown.
+pub(crate) static NOTIFY_TRANSFER: AtomicBool = AtomicBool::new(true);
+pub(crate) static NOTIFY_CLIPBOARD: AtomicBool = AtomicBool::new(true);
+pub(crate) static NOTIFY_CONNECTION: AtomicBool = AtomicBool::new(true);
+pub(crate) static NOTIFY_UPDATE: AtomicBool = AtomicBool::new(true);
 pub(crate) static DIAG_WARP_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static DIAG_MODE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static DIAG_SCROLL_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -121,6 +127,53 @@ pub(crate) static LAST_ABS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 pub(crate) static EDGE_TAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
 pub(crate) static EDGE_AT_EDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) static EDGE_LAST_HIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// ---- 押し抜け切替(1 台のデスクトップと同じ越境)----
+// 従来の到達回数方式は、境界でカーソルを 15px 跳ね返してから 2 回目を数える。
+// 跳ね返しが「壁にぶつかった」感触そのものになり、越えた手の移動量もどこにも
+// 使われないため、相手画面の端からまた動かし直すことになる。
+// 押し抜け方式は、境界で止められて無駄になった前方移動を距離として積み、
+// 閾値に達した瞬間に越える。その無駄になった距離ぶんを相手画面の内側へ
+// 持ち込むため、シームをまたいだ手の移動がそのまま相手の画面内の移動になる。
+/// 押し抜け方式(true=既定)。`KNIT_EDGE_MODE=taps` で従来の到達回数方式へ戻す
+pub static EDGE_PUSH: AtomicBool = AtomicBool::new(true);
+/// 越えるために必要な押し付け距離 px(Mac 指点標。f64 を AtomicU64 ビットで保持)。
+/// 小さいほどシームが薄くなるが、端で停まる動作と区別できなくなる
+pub(crate) static EDGE_PUSH_PX: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(6.0f64.to_bits());
+/// 押し抜いた距離を相手画面の入り位置へ反映する(既定 ON)。`KNIT_CARRY=0` で無効化
+pub static EDGE_CARRY: AtomicBool = AtomicBool::new(true);
+/// Mac 側: 境界に押し付けている間の累積 px(f64 ビット)と最終押し付け時刻(ms)
+pub(crate) static EDGE_PUSH_ACC: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0.0f64.to_bits());
+pub(crate) static EDGE_PUSH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Win モード中: 戻り境界に押し付けている間の累積。**Mac 指点標に換算して**持つ
+/// (同じ手の動きで往復できるようにするため、Windows の解像度感で数えない)
+pub(crate) static WIN_PUSH_ACC: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0.0f64.to_bits());
+pub(crate) static WIN_PUSH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 相手へ入った直後の戻り判定を抑える時間 ms(従来は 600 固定)。
+/// 押し抜け+持ち込みで入り位置が境界ちょうどでなくなるため短くできる
+pub static ENTER_GUARD_MS: AtomicU64 = AtomicU64::new(300);
+/// 移り先で体勢を立て直す猶予 ms(従来は 1500 固定)。境界での自動復帰を抑える
+pub static RETURN_GUARD_MS: AtomicU64 = AtomicU64::new(600);
+/// Mac へ戻った直後の再突入を抑える時間 ms(従来は 400 固定)
+pub static MAC_GUARD_MS: AtomicU64 = AtomicU64::new(250);
+
+/// 現在の押し付け距離の閾値 px
+pub fn edge_push_px() -> f64 {
+    f64::from_bits(EDGE_PUSH_PX.load(Ordering::Relaxed))
+}
+
+/// 押し付け距離の閾値を設定(1..=60 px にクランプ)。設定ウィンドウから呼ぶ
+pub fn set_edge_push_px(v: f64) {
+    EDGE_PUSH_PX.store(v.clamp(1.0, 60.0).to_bits(), Ordering::Relaxed);
+}
+/// 押し付け距離の閾値を環境変数から(不正値は既定のまま)
+pub fn set_edge_push_px_env(v: f64) {
+    if v.is_finite() {
+        set_edge_push_px(v);
+    }
+}
 // ---- Deskflow 標準オプション(画面位置 links / switchDelay / switchDoubleTap /
 // ---- switchCorners / clipboardSharing)----
 /// Windows 画面の位置(0=右/1=左/2=上/3=下)。Deskflow links 相当

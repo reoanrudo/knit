@@ -485,14 +485,14 @@ flowlink-orchestrator/          # 以下は将来追加する予定の構成
 
 ## 参照資料
 
-[research]: <~/knit/docs/research/2026-10-16-flowlink-settings-reference.md>
-[settings]: <~/knit/docs/settings-design.md>
-[orch-readme]: <~/flowlink-orchestrator/README.md>
-[orch-package]: <~/flowlink-orchestrator/package.json#L15-L24>
-[orch-round]: <~/flowlink-orchestrator/src/graphs/round.ts>
-[orch-agents]: <~/flowlink-orchestrator/src/agents/index.ts#L75-L143>
-[orch-llm]: <~/flowlink-orchestrator/src/agents/llm.ts#L37-L63>
-[orch-driver]: <~/flowlink-orchestrator/src/run-loop.ts#L28-L55>
+[research]: </Users/taguchireo/Documents/八幡平市地域おこし協力隊/05_個人/knit/docs/research/2026-10-16-flowlink-settings-reference.md>
+[settings]: </Users/taguchireo/Documents/八幡平市地域おこし協力隊/05_個人/knit/docs/settings-design.md>
+[orch-readme]: </Users/taguchireo/Documents/flowlink-orchestrator/README.md>
+[orch-package]: </Users/taguchireo/Documents/flowlink-orchestrator/package.json#L15-L24>
+[orch-round]: </Users/taguchireo/Documents/flowlink-orchestrator/src/graphs/round.ts>
+[orch-agents]: </Users/taguchireo/Documents/flowlink-orchestrator/src/agents/index.ts#L75-L143>
+[orch-llm]: </Users/taguchireo/Documents/flowlink-orchestrator/src/agents/llm.ts#L37-L63>
+[orch-driver]: </Users/taguchireo/Documents/flowlink-orchestrator/src/run-loop.ts#L28-L55>
 [lg-api]: <https://docs.langchain.com/oss/javascript/langgraph/use-graph-api>
 [lg-workflows]: <https://docs.langchain.com/oss/javascript/langgraph/workflows-agents>
 [lg-interrupts]: <https://docs.langchain.com/oss/javascript/langgraph/interrupts>

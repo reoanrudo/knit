@@ -1402,16 +1402,22 @@ pub(crate) fn enter_win_mode_cursor_lock() {
         *CUR_POS.lock().unwrap_or_else(|e| e.into_inner()) = (lock_x, lock_y);
         *LOCK_POS.lock().unwrap_or_else(|e| e.into_inner()) = Some((lock_x, lock_y));
         // 切替のきっかけになったスワイプの残り移動が、入り位置から戻り端へ届いて
-        // 即復帰するのを防ぐ。移り先で体勢を立て直す時間として全接続先で 1.5 秒の
-        // 猶予を置く(実機で Android・Windows とも切替直後の誤戻りが観測された)
-        EDGE_GUARD_UNTIL_MS.store(now_ms() + 1500, Ordering::Relaxed);
+        // 即復帰するのを防ぐ猶予(KNIT_RETURN_GUARD_MS。従来 1500ms 固定)。
+        // 押し抜け方式では戻りにも押し付け距離が必要で、入り位置も戻り辺から
+        // 離れているため、従来より短くしても「押し戻される」現象は起きない
+        EDGE_GUARD_UNTIL_MS.store(
+            now_ms() + RETURN_GUARD_MS.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
     }
 }
 
 /// 自動の戻り専用。target外は壁にし、位置の分からないgameモードでは推定しない。
 /// sessionのReturn受信でも、WIN_MODEを解除する前にこの関数を呼ぶ。
 /// 手動トグル/切断/緊急解放はleave_win_mode_cursor_unlockを直接使い必ず解放する。
-pub(crate) fn return_from_peer(ratio: f64) -> bool {
+/// carry は戻り境界に押し付けた距離(Mac 指点標)。越えたぶんだけ Mac 側の内側から
+/// 動き始めるため、行きと同じ連続体験になる(0 で従来の境界ちょうど)
+pub(crate) fn return_from_peer(ratio: f64, carry: f64) -> bool {
     if GAME_REL.load(Ordering::Relaxed) || !ratio.is_finite() {
         return false;
     }
@@ -1426,7 +1432,7 @@ pub(crate) fn return_from_peer(ratio: f64) -> bool {
         None if (0.0..=1.0).contains(&ratio) => ratio,
         None => return false,
     };
-    leave_win_mode_cursor_unlock_source(Some(source_ratio));
+    leave_win_mode_cursor_unlock_source(Some(source_ratio), carry.max(0.0));
     true
 }
 
@@ -1441,16 +1447,19 @@ pub(crate) fn leave_win_mode_cursor_unlock(ratio: Option<f64>) {
             None => r.clamp(0.0, 1.0),
         }
     });
-    leave_win_mode_cursor_unlock_source(mapped);
+    leave_win_mode_cursor_unlock_source(mapped, 0.0);
 }
 
-fn leave_win_mode_cursor_unlock_source(ny: Option<f64>) {
+fn leave_win_mode_cursor_unlock_source(ny: Option<f64>, carry: f64) {
     // 冒頭で WIN_MODE を解除し再突入ガードを置く(WIN_MODE の解除を呼び出し元任せに
     // すると、解除を忘れた経路でイベントタップが入力を握り続ける。ガードを最初に
     // 置くことで、復帰処理の途中で再切替が割り込む競合も塞ぐ。既に解除済みの
     // 呼び出し元からの呼び出しでも冪等)
     WIN_MODE.store(false, Ordering::Relaxed);
-    EDGE_GUARD_UNTIL_MS.store(now_ms() + 400, Ordering::Relaxed);
+    EDGE_GUARD_UNTIL_MS.store(
+        now_ms() + MAC_GUARD_MS.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
     gui::direct_input::new_session();
     trackpad::reset_session();
     // Windows が自力で検知できない離脱(ホットキー/Mac 内完結の左端/ウォッチドッグ)でも
@@ -1462,8 +1471,12 @@ fn leave_win_mode_cursor_unlock_source(ny: Option<f64>) {
     unsafe {
         // 前回位置の記憶は廃止: 入り方向も越えた境界の対応位置から入るため、
         // 覚えて戻す位置がなくなった
-        // 時間ガードを 400ms に増強し、復帰直後の再突入を防ぐ(距離ガードの代替)
-        EDGE_GUARD_UNTIL_MS.store(now_ms() + 400, Ordering::Relaxed);
+        // 復帰直後の再突入を防ぐ時間ガード(距離ガードの代替)。押し抜け方式では
+        // 復帰位置が境界から押し抜けぶんだけ内側なので、従来(400ms)より短くできる
+        EDGE_GUARD_UNTIL_MS.store(
+            now_ms() + MAC_GUARD_MS.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         // 注意: ここでライブ位置を同期すると「復帰ワープ前」の境界位置
         // (2309)を掴んでしまい、ガード明けに即再突入する原因になる。
         // CUR_POS はこの後のワープ先で上書きするため、ここでは同期しない
@@ -1496,8 +1509,12 @@ fn leave_win_mode_cursor_unlock_source(ny: Option<f64>) {
             let act = *ACTIVE_PEER.lock().unwrap_or_else(|e| e.into_inner());
             peers.get(act).and_then(|p| p.edge_monitor)
         };
-        // 出てきた境界の端(1px 内側)へ戻す。再突入は時間ガード(400ms)とダブルタップ判定が防ぐ
-        let inset: f64 = 1.0;
+        // 出てきた境界の内側へ戻す距離。押し抜いた距離ぶんだけ内側から再開すると、
+        // シームをまたいだ手の移動がそのまま Mac 内の移動になる(carry=0 で 1px=従来)。
+        // 反対側の端まで飛ばさないよう、戻る辺の長さの 40% までに収める。
+        // 再突入は時間ガード(MAC_GUARD_MS)と距離ガード(EDGE_REARM_PX)が防ぐ
+        let cap = (if dir >= 2 { g.main_h } else { g.main_w }).max(1.0) * 0.4;
+        let inset: f64 = 1.0 + carry.min(cap);
         let mon = edge_monitor.and_then(|mi| g.displays.get(mi));
         let (x, y) = if let Some(d) = mon {
             let r = ny.unwrap_or(0.5).clamp(0.0, 1.0);
@@ -1681,18 +1698,64 @@ pub(crate) fn along_ratio_on(g: &Geo, dir: u8, mon: Option<usize>, x: f64, y: f6
     }
 }
 
-/// 境界越えの入り位置: 相手側の「境界の辺」そのもの・境界に沿った比率 r。
-/// 越えた位置の対応点から動き始めるため、内側へ飛んで見えない(行きも戻りも同じ)。
-/// 受け側は座標を画面内へ収めるので 0.0 / 1.0 のまま渡してよい。
-/// 入り直後の戻り判定は ENTER_GUARD_UNTIL_MS(600ms)が抑える
-pub(crate) fn win_entry_pos(dir: u8, _screen: (f64, f64), r: f64) -> (f64, f64) {
+/// 入り位置: 相手側の「境界の辺」そのもの(または押し抜いた距離ぶん内側)・
+/// 境界に沿った比率 r。越えた位置の対応点から動き始めるため、内側へ飛んで
+/// 見えない(行きも戻りも同じ)。受け側は座標を画面内へ収めるので 0.0/1.0 のまま
+/// 渡してよい。入り直後の戻り判定は ENTER_GUARD_UNTIL_MS が抑える。
+/// carry は押し抜け距離(px=相手画面の指点標)。carry だけ相手画面の内側へ入った
+/// 位置から動き始めるため、シームをまたいだ手の移動がそのまま相手画面内の移動に
+/// なり、端で止めてまた動かし直す必要がなくなる。carry=0 は従来の「境界ちょうど」
+pub(crate) fn win_entry_pos_carry(dir: u8, screen: (f64, f64), r: f64, carry: f64) -> (f64, f64) {
+    let c = if carry.is_finite() && carry > 0.0 { carry } else { 0.0 };
+    // 受け側の動く範囲は abs モードと同じ span=w-2(0 除算を防ぐ)
+    let (sx, sy) = ((screen.0 - 2.0).max(1.0), (screen.1 - 2.0).max(1.0));
+    let cx = (c / sx).clamp(0.0, 1.0);
+    let cy = (c / sy).clamp(0.0, 1.0);
     match dir {
-        1 => (1.0, r), // 左へ出る → 相手の右端
-        2 => (r, 1.0), // 上へ出る → 相手の下端
-        3 => (r, 0.0), // 下へ出る → 相手の上端
-        _ => (0.0, r), // 右へ出る → 相手の左端
+        1 => (1.0 - cx, r), // 左へ出る → 相手の右端から内側へ
+        2 => (r, 1.0 - cy), // 上へ出る → 相手の下端から内側へ
+        3 => (r, cy),       // 下へ出る → 相手の上端から内側へ
+        _ => (cx, r),       // 右へ出る → 相手の左端から内側へ
     }
 }
+
+/// 境界(距離 0)を超えて進んだ増分量 px。境界までの移動は実際にカーソルを
+/// 動かすため圧力に数えない。後退や境界に沿った平行移動は 0 を返す。
+/// gap は「境界までの距離」で内側が正。積算位置は clamp されないため負になる
+pub(crate) fn edge_overshoot(gap_before: f64, gap_after: f64) -> f64 {
+    let over = |g: f64| if g.is_finite() && g < 0.0 { -g } else { 0.0 };
+    let d = over(gap_after) - over(gap_before);
+    if d > 0.0 {
+        d
+    } else {
+        0.0
+    }
+}
+
+/// 押し付け累積の更新(純粋関数)。押し付けが窓時間より空いたら積み直すため、
+/// 境界で小休止する動作が積み上がって勝手に越えるのを防ぐ
+pub(crate) fn push_accum(prev: f64, overshoot: f64, gap_ms: u64, window_ms: u64) -> f64 {
+    let over = if overshoot.is_finite() && overshoot > 0.0 { overshoot } else { 0.0 };
+    let base = if prev.is_finite() && gap_ms <= window_ms { prev } else { 0.0 };
+    base + over
+}
+
+/// 押し抜いた距離(Mac 指点標)を相手画面の指点標へ写す。abs モードの画面比率
+/// 補正と同じ係数を使うため、越境の前後で手の移動距離が揃う。
+/// 相手の範囲を越えさせないよう span の半分までに収める
+pub(crate) fn carry_to_peer(mac_px: f64, ratio: f64, peer_span: f64) -> f64 {
+    if !mac_px.is_finite()
+        || mac_px <= 0.0
+        || !ratio.is_finite()
+        || ratio <= 0.0
+        || !peer_span.is_finite()
+        || peer_span <= 0.0
+    {
+        return 0.0;
+    }
+    (mac_px * ratio).min(peer_span * 0.5)
+}
+
 
 /// abs モードで Mac へ戻る判定: 仮想カーソル(WIN_CUR)は移動のたびに
 /// clamp(0.0, 幅-2.0) で境界に止まるため、その止まり値との一致=境界そのものに
@@ -1958,6 +2021,10 @@ pub(crate) unsafe extern "C" fn tap_callback(
                 if gap(px, py) > 8.0 {
                     EDGE_AT_EDGE.store(false, Ordering::Relaxed);
                     EDGE_STAY_SINCE_MS.store(0, Ordering::Relaxed);
+                    // 押し付けも捨てる。端で押しそうな動作の間に離れている場合へ
+                    // 古い押し抜け距離が尾を引かない
+                    EDGE_PUSH_ACC.store(0.0f64.to_bits(), Ordering::Relaxed);
+                    EDGE_PUSH_MS.store(0, Ordering::Relaxed);
                 }
                 // 戻った直後は境界ちょうどに出るため、境界から離れるまで再突入を受け付けない
                 if gap(px, py) > EDGE_REARM_PX
@@ -2026,6 +2093,9 @@ pub(crate) unsafe extern "C" fn tap_callback(
                     // switchDelay: 端に N ms 滞ってから切替(0=無効)。
                     // 滞在判定は「端に到達し続けている」間のみ継続する
                     let delay = SWITCH_DELAY_MS.load(Ordering::Relaxed);
+                    // 押し抜いた距離(px, Mac 指点標)。入り位置を相手画面の内側へ
+                    // 進める材料。越え方(押し抜け/速度/滞在)で決まる
+                    let mut push_carry = 0.0f64;
                     if delay > 0 && !fast {
                         let now = now_ms();
                         let since = EDGE_STAY_SINCE_MS.load(Ordering::Relaxed);
@@ -2037,33 +2107,63 @@ pub(crate) unsafe extern "C" fn tap_callback(
                             return event; // まだ規定時間に達していない
                         }
                         EDGE_STAY_SINCE_MS.store(0, Ordering::Relaxed);
-                    } else if delay == 0 && !fast && !EDGE_AT_EDGE.swap(true, Ordering::Relaxed) {
-                        // switchDoubleTap: 閾値を「下から跨いだ瞬間」だけをヒットと数え、
-                        // 判定窓(DOUBLE_TAP_MS)以内の 2回目のヒットでのみ切替する。
-                        // カーソルが境界に張り付いたまま出す delta は継続扱いで数えない
-                        let taps = EDGE_TAPS.load(Ordering::Relaxed);
+                    } else if delay == 0 && !fast {
                         let now = now_ms();
-                        let win_ms = DOUBLE_TAP_MS.load(Ordering::Relaxed).max(100);
-                        let prev = EDGE_LAST_HIT_MS.swap(now, Ordering::Relaxed);
-                        let fire = taps <= 1 || (prev > 0 && now.saturating_sub(prev) <= win_ms);
-                        if !fire {
-                            // 1回目: 境界から少し内側へ弾き返す。壁に当たった感触で
-                            // 「もう一度押すと通る」ことを体感させる(本質の可視化)
-                            eprintln!("[edge] 1回目の到達(跳ね返し)");
-                            // 配置番号(0-7)ではなく方向で判定する(旧実装は左上/左下配置で
-                            // 右端へ弾き返していた)
-                            let (bx, by) = match dir {
-                                1 => (g.min_x + 15.0, loc.y),
-                                2 => (loc.x, g.min_y + 15.0),
-                                3 => (loc.x, g.max_y - 15.0),
-                                _ => (g.max_x - 15.0, loc.y),
-                            };
-                            CGWarpMouseCursorPosition(CGPoint { x: bx, y: by });
-                            *CUR_POS.lock().unwrap_or_else(|e| e.into_inner()) = (bx, by);
-                            EDGE_AT_EDGE.store(false, Ordering::Relaxed);
-                            return event;
+                        if EDGE_PUSH.load(Ordering::Relaxed) {
+                            // 押し抜け: 境界を壁として弾き返さず、境界で止められて
+                            // 無駄になった前方移動を距離として積む。境界に触れるだけ
+                            // (停まるだけ)では越えず、閾値ぶん押し抜いた瞬間に越える。
+                            // 1 台のデスクトップでシームをまたいだ手の移動と同じになる
+                            let over = edge_overshoot(gap(px - dx, py - dy), gap(px, py));
+                            let win_ms = DOUBLE_TAP_MS.load(Ordering::Relaxed).max(100);
+                            let prev = EDGE_PUSH_MS.swap(now, Ordering::Relaxed);
+                            let acc = push_accum(
+                                f64::from_bits(EDGE_PUSH_ACC.load(Ordering::Relaxed)),
+                                over,
+                                if prev == 0 { 0 } else { now.saturating_sub(prev) },
+                                win_ms,
+                            );
+                            if acc < crate::edge_push_px() {
+                                EDGE_PUSH_ACC.store(acc.to_bits(), Ordering::Relaxed);
+                                return event; // まだ押している途中(境界で停まったまま)
+                            }
+                            // 発火: 押し抜いた距離は入り位置へ使い、判定状態はここで消費
+                            push_carry = acc;
+                            EDGE_PUSH_ACC.store(0.0f64.to_bits(), Ordering::Relaxed);
+                            EDGE_PUSH_MS.store(0, Ordering::Relaxed);
+                            eprintln!(
+                                "[edge] 押し抜け越境 {:.1}px at ({:.0},{:.0})",
+                                acc, loc.x, loc.y
+                            );
+                        } else if !EDGE_AT_EDGE.swap(true, Ordering::Relaxed) {
+                            // switchDoubleTap(KNIT_EDGE_MODE=taps): 閾値を「下から跨いだ
+                            // 瞬間」だけをヒットと数え、判定窓(DOUBLE_TAP_MS)以内の
+                            // 2回目のヒットでのみ切替する。カーソルが境界に張り付いたまま
+                            // 出す delta は継続扱いで数えない
+                            let taps = EDGE_TAPS.load(Ordering::Relaxed);
+                            let win_ms = DOUBLE_TAP_MS.load(Ordering::Relaxed).max(100);
+                            let prev = EDGE_LAST_HIT_MS.swap(now, Ordering::Relaxed);
+                            let fire =
+                                taps <= 1 || (prev > 0 && now.saturating_sub(prev) <= win_ms);
+                            if !fire {
+                                // 1回目: 境界から少し内側へ弾き返す。壁に当たった感触で
+                                // 「もう一度押すと通る」ことを体感させる(本質の可視化)
+                                eprintln!("[edge] 1回目の到達(跳ね返し)");
+                                // 配置番号(0-7)ではなく方向で判定する(旧実装は左上/左下配置で
+                                // 右端へ弾き返していた)
+                                let (bx, by) = match dir {
+                                    1 => (g.min_x + 15.0, loc.y),
+                                    2 => (loc.x, g.min_y + 15.0),
+                                    3 => (loc.x, g.max_y - 15.0),
+                                    _ => (g.max_x - 15.0, loc.y),
+                                };
+                                CGWarpMouseCursorPosition(CGPoint { x: bx, y: by });
+                                *CUR_POS.lock().unwrap_or_else(|e| e.into_inner()) = (bx, by);
+                                EDGE_AT_EDGE.store(false, Ordering::Relaxed);
+                                return event;
+                            }
+                            EDGE_LAST_HIT_MS.store(0, Ordering::Relaxed);
                         }
-                        EDGE_LAST_HIT_MS.store(0, Ordering::Relaxed);
                     }
                     // 予告もファイルも、実際に越える端末へ送る。先に送信先を確定する。
                     // この辺に割り当てられた端末へ入力の送信先を切り替える
@@ -2100,15 +2200,19 @@ pub(crate) unsafe extern "C" fn tap_callback(
                             EDGE_AT_EDGE.store(false, Ordering::Relaxed);
                             EDGE_LAST_HIT_MS.store(0, Ordering::Relaxed);
                             EDGE_STAY_SINCE_MS.store(0, Ordering::Relaxed);
+                            EDGE_PUSH_ACC.store(0.0f64.to_bits(), Ordering::Relaxed);
+                            EDGE_PUSH_MS.store(0, Ordering::Relaxed);
                             return event;
                         };
                         handoff = Some((files, id));
                     }
                     WIN_MODE.store(true, Ordering::Relaxed);
-                    // 入り直後の戻り判定を 600ms 抑制する: warp 直後の残りの移動入力で
-                    // 仮想カーソルが端まで一気に運ばれ、操作する間もなく Mac へ戻される
-                    // (「押し戻される」報告)のを防ぐ
-                    ENTER_GUARD_UNTIL_MS.store(now_ms() + 600, Ordering::Relaxed);
+                    // 入り直後の戻り判定を一定時間抑制する(KNIT_ENTER_GUARD_MS)。
+                    // warp 直後の残りの移動入力で仮想カーソルが端まで一気に運ばれ、
+                    // 操作する間もなく Mac へ戻される(「押し戻される」報告)を防ぐ。
+                    // 押し抜けでは入り位置が戻り辺から離れるため、従来(600ms)より短い
+                    let enter_guard = ENTER_GUARD_MS.load(Ordering::Relaxed);
+                    ENTER_GUARD_UNTIL_MS.store(now_ms() + enter_guard, Ordering::Relaxed);
                     DIAG_MODE_COUNT.fetch_add(1, Ordering::Relaxed);
                     // 到達時の速度を添える(§24 用の計装。速い=意図的な越え、
                     // 遅い=停止しようとして端に触れた、の分布を実機で見る)
@@ -2173,7 +2277,23 @@ pub(crate) unsafe extern "C" fn tap_callback(
                     //(反転なし: 画面上端同士が対応)
                     let (nx, ny) = {
                         let (ww, wh) = *WIN_SCREEN.lock().unwrap_or_else(|e| e.into_inner());
-                        win_entry_pos(dir, (ww, wh), target_ratio)
+                        // 押し抜いた距離を abs モードと同じ画面比率で Windows 指点標へ
+                        // 写し、入り位置をそのぶん内側へ進める(KNIT_CARRY=0 で境界ちょうど)
+                        let carry = if EDGE_CARRY.load(Ordering::Relaxed) && push_carry > 0.0 {
+                            let (mw, mh) = {
+                                let g = geo();
+                                (g.main_w, g.main_h)
+                            };
+                            let (sx, sy) = ((ww - 2.0) / mw, (wh - 2.0) / mh);
+                            if dir >= 2 {
+                                carry_to_peer(push_carry, sy, wh - 2.0)
+                            } else {
+                                carry_to_peer(push_carry, sx, ww - 2.0)
+                            }
+                        } else {
+                            0.0
+                        };
+                        win_entry_pos_carry(dir, (ww, wh), target_ratio, carry)
                     };
                     send_msg(&Msg::Warp { nx, ny });
                     eprintln!("[warp] -> win ({:.2},{:.2})", nx, ny);
@@ -2451,10 +2571,18 @@ pub(crate) unsafe extern "C" fn tap_callback(
                     }
                     let (span_x, span_y) = (ww - 2.0, wh - 2.0);
                     let (sx, sy) = (span_x / mw, span_y / mh);
-                    let (nx, ny, at_left) = {
+                    let (nx, ny, at_left, back_carry) = {
                         let mut wc = WIN_CUR.lock().unwrap_or_else(|e| e.into_inner());
-                        wc.0 = (wc.0 + dx * sc * sx).clamp(0.0, span_x);
-                        wc.1 = (wc.1 + dy * sc * sy).clamp(0.0, span_y);
+                        // clamp 前の位置で戻り境界を超えた量を測る(clamp 後は 0 で止まり、
+                        // 押し抜いた量が消える)。Windows 指点標は Mac 指点標へ換算して
+                        // 積むため、越境の前後で同じ手の動きで戻れる
+                        let (ux, uy) = (wc.0 + dx * sc * sx, wc.1 + dy * sc * sy);
+                        let over_mac = edge_overshoot(
+                            abs_edge_dist(dir, wc.0, wc.1, ww, wh),
+                            abs_edge_dist(dir, ux, uy, ww, wh),
+                        ) / (if dir >= 2 { sy } else { sx });
+                        wc.0 = ux.clamp(0.0, span_x);
+                        wc.1 = uy.clamp(0.0, span_y);
                         // Mac 側へ戻る辺は Windows の位置で決まる(右配置なら Windows の左端、
                         // 左配置なら右端、上配置なら下端、下配置なら上端)。旧実装は常に
                         // 左端で判定し、上下配置では Windows の左端に触れるだけで戻っていた
@@ -2462,6 +2590,10 @@ pub(crate) unsafe extern "C" fn tap_callback(
                         // 入った直後の位置は戻る辺ちょうど。そこから離れるまでは戻さない
                         if abs_edge_dist(dir, wc.0, wc.1, ww, wh) > EDGE_REARM_PX {
                             RETURN_ARMED.store(true, Ordering::Relaxed);
+                            // 戻り辺から離れたので押し付けも積み直す(前の動作の距離を
+                            // 持ち込まない)
+                            WIN_PUSH_ACC.store(0.0f64.to_bits(), Ordering::Relaxed);
+                            WIN_PUSH_MS.store(0, Ordering::Relaxed);
                         }
                         // clampの止まり位置を1.0へ正規化し、targetの端点も到達可能にする。
                         let ratio = if dir >= 2 { wc.0 / span_x } else { wc.1 / span_y };
@@ -2469,16 +2601,51 @@ pub(crate) unsafe extern "C" fn tap_callback(
                         let at_edge = RETURN_ARMED.load(Ordering::Relaxed)
                             && in_target
                             && abs_edge_reached(dir, wc.0, wc.1, ww, wh);
+                        // 押し抜け: 戻り辺に触れただけでは戻さず、押し抜いた距離が閾値に
+                        // 達した瞬間に戻る(行きの境界と同じ薄さ)。これで入り直後に即
+                        // 戻される「押し戻される」現象は時間ガードではなく構造で消える
+                        let mut carry = 0.0f64;
+                        let pushed = if !at_edge {
+                            false
+                        } else if !EDGE_PUSH.load(Ordering::Relaxed) {
+                            true // KNIT_EDGE_MODE=taps は従来どおり境界到達で即戻る
+                        } else {
+                            let now = now_ms();
+                            let win_ms = DOUBLE_TAP_MS.load(Ordering::Relaxed).max(100);
+                            let prev = WIN_PUSH_MS.swap(now, Ordering::Relaxed);
+                            let acc = push_accum(
+                                f64::from_bits(WIN_PUSH_ACC.load(Ordering::Relaxed)),
+                                over_mac,
+                                if prev == 0 { 0 } else { now.saturating_sub(prev) },
+                                win_ms,
+                            );
+                            if acc < crate::edge_push_px() {
+                                WIN_PUSH_ACC.store(acc.to_bits(), Ordering::Relaxed);
+                                false
+                            } else {
+                                carry = acc;
+                                WIN_PUSH_ACC.store(0.0f64.to_bits(), Ordering::Relaxed);
+                                WIN_PUSH_MS.store(0, Ordering::Relaxed);
+                                eprintln!("[edge] 押し抜け復帰 {:.1}px", acc);
+                                true
+                            }
+                        };
                         (
                             wc.0 / span_x,
                             wc.1 / span_y,
                             !HOTKEY_ONLY.load(Ordering::Relaxed)
                                 && event_type == EVT_MOUSE_MOVED
                                 && at_edge
+                                && pushed
                                 && now_ms()
                                     >= EDGE_GUARD_UNTIL_MS.load(Ordering::Relaxed)
                                 && now_ms()
                                     >= ENTER_GUARD_UNTIL_MS.load(Ordering::Relaxed),
+                            if EDGE_CARRY.load(Ordering::Relaxed) {
+                                carry
+                            } else {
+                                0.0
+                            },
                         )
                     };
                     // 毎イベント送信(量子化スキップは低速時にステップ感が出るため廃止)
@@ -2487,7 +2654,7 @@ pub(crate) unsafe extern "C" fn tap_callback(
                     send_msg(&Msg::MouseAbs { nx, ny });
                     // 左端到達はMac内完結で即復帰(Win往復のRTT分を削減)
                     // ドラッグ中は意図しない復帰をしない(ボタン操作中の境界越えのため)
-                    if at_left && return_from_peer(if dir >= 2 { nx } else { ny }) {
+                    if at_left && return_from_peer(if dir >= 2 { nx } else { ny }, back_carry) {
                         DIAG_MODE_COUNT.fetch_add(1, Ordering::Relaxed);
                         // 診断: どの位置で戻り判定になったか(推定と実物のずれの調査用)
                         let (aww, awh) =
@@ -2634,25 +2801,95 @@ pub(crate) unsafe extern "C" fn tap_callback(
 
 #[cfg(test)]
 mod entry_pos_tests {
-    use super::win_entry_pos;
+    use super::win_entry_pos_carry as entry;
     const SCREEN: (f64, f64) = (1920.0, 1080.0);
 
     #[test]
     fn enters_exactly_on_the_peer_side_that_hosts_the_boundary() {
-        // 右へ出る = 相手は右 → 相手の左端そのものから入る
-        assert_eq!(win_entry_pos(0, SCREEN, 0.5), (0.0, 0.5));
+        // 右へ出る = 相手は右 → 相手の左端そのものから入る(押し抜いていない時)
+        assert_eq!(entry(0, SCREEN, 0.5, 0.0), (0.0, 0.5));
     }
 
     #[test]
     fn enters_on_the_peer_side_opposite_the_mac_exit_direction() {
-        assert_eq!(win_entry_pos(1, SCREEN, 0.25), (1.0, 0.25)); // 左へ出る → 相手の右端
-        assert_eq!(win_entry_pos(2, SCREEN, 0.5), (0.5, 1.0)); // 上へ出る → 相手の下端
-        assert_eq!(win_entry_pos(3, SCREEN, 0.5), (0.5, 0.0)); // 下へ出る → 相手の上端
+        assert_eq!(entry(1, SCREEN, 0.25, 0.0), (1.0, 0.25)); // 左へ出る → 相手の右端
+        assert_eq!(entry(2, SCREEN, 0.5, 0.0), (0.5, 1.0)); // 上へ出る → 相手の下端
+        assert_eq!(entry(3, SCREEN, 0.5, 0.0), (0.5, 0.0)); // 下へ出る → 相手の上端
     }
 
     #[test]
     fn entry_does_not_depend_on_the_peer_screen_size() {
-        assert_eq!(win_entry_pos(0, (0.0, 0.0), 0.5), (0.0, 0.5));
+        assert_eq!(entry(0, (0.0, 0.0), 0.5, 0.0), (0.0, 0.5));
+    }
+
+    #[test]
+    fn push_distance_moves_the_entry_inside_the_peer_screen() {
+        // 押し抜いた 96px(Win 指点標)だけ、相手の左端から内側へ入って再開する
+        let (x, y) = entry(0, SCREEN, 0.5, 96.0);
+        assert!((x - 96.0 / 1918.0).abs() < 1e-9);
+        assert_eq!(y, 0.5);
+        // 逆向き(左へ出る)は相手の右端から内側へ
+        let (bx, _) = entry(1, SCREEN, 0.25, 96.0);
+        assert!((bx - (1.0 - 96.0 / 1918.0)).abs() < 1e-9);
+        // 上へ出る場合は下端から内側へ
+        let (_, cy) = entry(2, SCREEN, 0.5, 96.0);
+        assert!((cy - (1.0 - 96.0 / 1078.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn carry_cannot_walk_past_the_peer_screen() {
+        // 画面幅を超える押し抜け距離でも位置は正規化されて画面内に収まる
+        let (x, _) = entry(0, SCREEN, 0.5, 1e9);
+        assert!((0.0..=1.0).contains(&x));
+        // 不正値は境界ちょうど(carry なし)と同じ
+        assert_eq!(entry(0, SCREEN, 0.5, f64::NAN), (0.0, 0.5));
+        assert_eq!(entry(0, SCREEN, 0.5, -40.0), (0.0, 0.5));
+    }
+}
+
+#[cfg(test)]
+mod push_seam_tests {
+    use super::{carry_to_peer, edge_overshoot, push_accum};
+
+    #[test]
+    fn only_the_motion_past_the_boundary_counts() {
+        // 境界まで 10px、この移動は 40px 先へ進んだ → 30px が押し抜き
+        assert_eq!(edge_overshoot(10.0, -30.0), 30.0);
+        // 境界に触れただけ(0)では押したことにはならない = 停まるだけで越えない
+        assert_eq!(edge_overshoot(10.0, 0.0), 0.0);
+        // 境界に張り付いたままの押し付けはすべて押した量になる(積算は负へ伸びる)
+        assert_eq!(edge_overshoot(-12.0, -20.0), 8.0);
+        // 後退と境界に沿った平行移動は 0
+        assert_eq!(edge_overshoot(-20.0, -5.0), 0.0);
+        assert_eq!(edge_overshoot(0.0, 0.0), 0.0);
+        // 境界から遠い位置(範囲外=MAX)からの到達も、超えたぶんだけ
+        assert_eq!(edge_overshoot(f64::MAX, -4.0), 4.0);
+    }
+
+    #[test]
+    fn pressure_is_dropped_when_the_push_stalls() {
+        // 窓内の押し付けは積み上がる(押し抜きの完了へ向かう)
+        assert_eq!(push_accum(5.0, 4.0, 40, 700), 9.0);
+        // 押し付けが窓より空いたら積み直し(端で小休止が勝手に越えないため)
+        assert_eq!(push_accum(9.0, 4.0, 900, 700), 4.0);
+        // 押し付けていないイベント(平行移動)は距離を増やさない
+        assert_eq!(push_accum(9.0, 0.0, 10, 700), 9.0);
+        // 不正値は積み直しの起点にする
+        assert_eq!(push_accum(f64::NAN, 4.0, 10, 700), 4.0);
+    }
+
+    #[test]
+    fn carry_maps_through_the_same_screen_ratio_as_abs_moves() {
+        // Mac 1440px → Win 1918px の比率で手の移動距離をそのまま写す
+        let ratio = 1918.0 / 1440.0;
+        let c = carry_to_peer(12.0, ratio, 1918.0);
+        assert!((c - 12.0 * ratio).abs() < 1e-9);
+        // 押し抜きが極端でも相手の範囲の半分まで(端の反対側へ飛ばさない)
+        assert_eq!(carry_to_peer(1e6, ratio, 1918.0), 1918.0 * 0.5);
+        // 画面情報がない/不正なら持ち込まない(従来動作へ落ちる)
+        assert_eq!(carry_to_peer(12.0, 0.0, 1918.0), 0.0);
+        assert_eq!(carry_to_peer(12.0, ratio, 0.0), 0.0);
+        assert_eq!(carry_to_peer(0.0, ratio, 1918.0), 0.0);
     }
 }
 
@@ -2700,8 +2937,8 @@ mod side_geometry_tests {
         PEERS.lock().unwrap_or_else(|e| e.into_inner())[0].edge_monitor = Some(9);
         assert_eq!(super::find_enter_edge(&g, 1050.0, 260.0).1, None);
         // 自動Returnもtarget外/非有限では解除しない(CGの呼び出しに到達しない)。
-        assert!(!super::return_from_peer(0.2));
-        assert!(!super::return_from_peer(f64::NAN));
+        assert!(!super::return_from_peer(0.2, 0.0));
+        assert!(!super::return_from_peer(f64::NAN, 0.0));
     }
 
     fn peer(side: u8) -> PeerEntry {

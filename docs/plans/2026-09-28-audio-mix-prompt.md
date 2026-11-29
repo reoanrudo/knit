@@ -7,7 +7,7 @@ Knit(Mac から Windows・Android タブレットを操作する入力共有ツ�
 「すべての端末の音を Mac(ホスト)に集めて混ぜて鳴らす」機能を実装してください。
 返答は日本語のです・ます調で。コミット・push は私が指示した時だけ行ってください。
 
-リポジトリ: ~/knit
+リポジトリ: /Users/taguchireo/Documents/八幡平市地域おこし協力隊/05_個人/knit
 最初に読むもの: docs/android.md、docs/plans/2026-09-28-android-handoff.md、
 docs/product-definition.md(「共有の対象と行き先を明確にする」「対応機能と許可した機能を区別する」)。
 作業前に `source $HOME/.cargo/env`、`git status`、`git log -5` で状態を確認すること。

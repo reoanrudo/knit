@@ -7,7 +7,7 @@
 実装・コード変更は行いません。判定資料を作って私に返すまでが仕事です。
 返答は日本語のです・ます調で。コミットは私が指示した時だけ行ってください。
 
-リポジトリ: ~/knit
+リポジトリ: /Users/taguchireo/Documents/八幡平市地域おこし協力隊/05_個人/knit
 最初に読むもの:
 - docs/research/2026-09-28-essence-review.md(本質の定義と判定の5つの問い。この監査の物差し)
 - docs/product-definition.md(製品の思想)、docs/vision.md(North Star・§19のレイヤー順序・§21入れないもの)

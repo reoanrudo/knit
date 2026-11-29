@@ -176,11 +176,13 @@ pub(crate) fn session_receive_loop(reader: &mut std::io::BufReader<secure::Reade
                             if !WIN_MODE.load(Ordering::Relaxed) {
                                 continue;
                             }
-                            if crate::tap::return_from_peer(ny) {
+                            // carry 0: Windows 側が端に到達したと知らせに来る経路は、
+                            // 押し抜いた距離を測れない(測るのは Mac 側の abs 経路だけ)
+                            if crate::tap::return_from_peer(ny, 0.0) {
                                 eprintln!("[mode] MAC (return)");
                             }
                         }
-                        Msg::Clip { text } => {
+                        Msg::Clip { text, ts } => {
                             if !CLIP_SHARE.load(Ordering::Relaxed) || !knit_common::share::allow_clip() {
                                 continue;
                             }
@@ -192,7 +194,8 @@ pub(crate) fn session_receive_loop(reader: &mut std::io::BufReader<secure::Reade
                                     .saturating_sub(BIG_CLIP_NOTIFY_MS.swap(now, Ordering::Relaxed))
                                     >= 60_000
                                 {
-                                    notify(
+                                    crate::notify_as(
+                                        crate::Notice::Clipboard,
                                         "Knit",
                                         &knit_common::history::too_large_clip_message(&text),
                                     );
@@ -200,6 +203,16 @@ pub(crate) fn session_receive_loop(reader: &mut std::io::BufReader<secure::Reade
                                 continue;
                             }
                             {
+                                let mut clip_state = knit_common::clipclock::device_state().lock().unwrap_or_else(|e| e.into_inner());
+                                let pt = knit_common::clipclock::wall_ms();
+                                let count = with_pool(clipboard_change_count);
+                                if knit_common::clipclock::has_pending_local_copy(count, LAST_SYNC_COUNT.load(Ordering::Relaxed)) {
+                                    clip_state.local_copy(pt);
+                                }
+                                if !clip_state.receive(ts, pt) {
+                                    eprintln!("[clip] 古いコピーのため適用しません");
+                                    continue;
+                                }
                                 // Windows の CRLF は Mac 向けに LF へ正規化
                                 let text = if text.contains("\r\n") {
                                     text.replace("\r\n", "\n")
@@ -242,7 +255,8 @@ pub(crate) fn session_receive_loop(reader: &mut std::io::BufReader<secure::Reade
                                 *degrade = next;
                                 drop(degrade);
                                 if guide {
-                                    notify(
+                                    crate::notify_as(
+                                        crate::Notice::Connection,
                                         "Knit",
                                         "遅延が続いています(80ms超)。Wi-Fiの場合は有線直結を検討してください。経路は設定「接続」で確認できます",
                                     );
@@ -350,10 +364,8 @@ pub(crate) fn session_receive_loop(reader: &mut std::io::BufReader<secure::Reade
     false
 }
 
-/// セッション終了の共通後処理(スロット解除・切断通知・WIN 中なら正規 leave)。
-/// auto_fallback=true は待機中の別端末へ自動で切り替わる見込みがあるため、
-/// 切断通知を出さない(直後の切替通知と二重になる)
-pub(crate) fn on_disconnect(auto_fallback: bool) {
+/// セッション終了の共通後処理(スロット解除・WIN 中なら正規 leave)。
+pub(crate) fn on_disconnect() {
     incoming_drag::reset();
     {
         let mut guard = STREAM_SLOT
@@ -394,16 +406,6 @@ pub(crate) fn on_disconnect(auto_fallback: bool) {
     }
     eprintln!("[conn] lost. waiting for reconnect...");
     eprintln!("[conn-metric] lost unix_ms={}", crate::state::wall_ms());
-    // ネットワークのフラップで通知が連打されるのを防ぐ(再接続通知と同じ
-    // 60 秒の間引き)。自動切替が決まっているときは切替通知だけを出す
-    static LAST_DISCONNECT_NOTIFY_MS: AtomicU64 = AtomicU64::new(0);
-    if !auto_fallback {
-        let now = now_ms();
-        if now.saturating_sub(LAST_DISCONNECT_NOTIFY_MS.load(Ordering::Relaxed)) >= 60_000 {
-            LAST_DISCONNECT_NOTIFY_MS.store(now, Ordering::Relaxed);
-            notify("Knit", "切断しました(自動で再接続します)");
-        }
-    }
     BULK_LINK.clear();
 }
 
@@ -603,6 +605,11 @@ pub(crate) fn server_thread(
                 continue;
             }
         };
+        if !crate::power::should_connect() {
+            crate::power::log_rejected();
+            drop(stream);
+            continue;
+        }
         eprintln!("[conn] accepted from {peer}");
         // 接続元の制限(既定は LAN・有線直結のみ。Tailscale は KNIT_ALLOW_TS=1、
         // インターネット側は KNIT_ALLOW_ANY=1 で許可)。認証は暗号化ハンドシェイクで行う
@@ -644,6 +651,10 @@ pub(crate) fn server_thread(
                 continue;
             }
         };
+        if !crate::power::should_connect() {
+            crate::power::log_rejected();
+            continue;
+        }
         throttle.success();
         eprintln!(
             "[conn] established: {disp} (id={dev}) 画面 {}x{} モニター: {}",
@@ -671,6 +682,9 @@ pub(crate) fn server_thread(
             {
                 let _change = PEER_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
                 let mut slot = STREAM_SLOT.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+                if !crate::power::should_connect() {
+                    return;
+                }
                 let mut entries = PEERS.lock().unwrap_or_else(|e| e.into_inner());
                 let mut active = ACTIVE_PEER.lock().unwrap_or_else(|e| e.into_inner());
                 let previous = *active;
@@ -741,7 +755,7 @@ pub(crate) fn server_thread(
             }
             if let peers::Departure::Active { next } = departure {
                 // 待機端末へ自動で切り替わる場合は切断通知を出さない(二重になる)
-                on_disconnect(next.is_some());
+                on_disconnect();
                 if let Some(id) = next { activate_peer_id_locked(&id, "自動切替"); }
             }
 
@@ -818,6 +832,9 @@ pub(crate) fn client_attempt(s: TcpStream, token: &str, screen_w: f64, screen_h:
             .unwrap()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if !crate::power::should_connect() {
+            return Err("スリープ中のため接続を閉じます".into());
+        }
         *guard = Some(hw);
         OUTBOUND_GENERATION.fetch_add(1, Ordering::SeqCst);
     }
@@ -826,21 +843,9 @@ pub(crate) fn client_attempt(s: TcpStream, token: &str, screen_w: f64, screen_h:
     // 現在の ⌘キー設定を同期(クライアントモードの確立時)
     send_cfg();
     eprintln!("[conn] established");
-    let peer = PEER_NAME.lock().map(|n| n.clone()).unwrap_or_default();
-    crate::notify_connection(
-        "Knit",
-        &format!(
-            "{} と接続しました",
-            if peer.is_empty() {
-                "端末".into()
-            } else {
-                peer
-            }
-        ),
-    );
     // クライアントモードは単一接続のため my_id 空(=常にアクティブ扱い)
     let bye = session_receive_loop(&mut reader, "", 0);
-    on_disconnect(false);
+    on_disconnect();
     if bye {
         // 相手の Bye による正常終了(役割切替の再接続待ち等)。Ok として返し、
         // 呼び出し側のバックオフをリセットさせる(異常切断だけ待ち時間を進める)
@@ -872,6 +877,10 @@ pub(crate) fn client_thread(
         if crate::role_generation_stale(generation) {
             eprintln!("[conn] 接続試行を終了しました(役割の切り替え・世代 {generation})");
             return;
+        }
+        if !crate::power::should_connect() {
+            WAKE.sleep(Duration::from_secs(2));
+            continue;
         }
         // 既知候補(KNIT_HOST・保存済みピア)へのダイヤルを LAN 発見と並行に始める:
         // 発見が応答しない環境(Tailscale・AP 隔離・相手が再起動中)では、従来は

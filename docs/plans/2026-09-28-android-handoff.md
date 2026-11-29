@@ -10,7 +10,7 @@
 Knit(Mac⇄Windows の入力共有ツール、Rust)の Android タブレット操作機能の続きを担当してください。
 返答は日本語のです・ます調で。コミット・push は私が指示した時だけ行ってください。
 
-リポジトリ: ~/knit
+リポジトリ: /Users/taguchireo/Documents/八幡平市地域おこし協力隊/05_個人/knit
 (GitHub: reoanrudo/knit。v0.26.0 まで公開済み。Android 機能は未コミット)
 最初に読むもの: docs/android.md(仕様・検証状況)、docs/product-definition.md(製品の思想)、
 docs/plans/2026-09-28-android-handoff.md(この引き継ぎ書の本文)。

@@ -15,6 +15,8 @@ mod conn;
 mod desktop_settings;
 mod diag;
 mod doctor;
+mod extend;
+mod extend_capture;
 mod file_drag;
 mod files;
 mod gui;
@@ -22,6 +24,7 @@ mod incoming_drag;
 mod objc;
 mod outgoing;
 mod peers;
+mod power;
 mod screen_settings;
 mod session;
 mod state;
@@ -29,6 +32,7 @@ mod supervise;
 mod tap;
 mod trackpad;
 mod updater;
+mod vdisplay;
 
 // 分割したモジュールの item を crate ルートへ再エクスポートする。
 // 他モジュールの crate:: 参照・use crate::*・テストの use super::* の解決を保つため
@@ -92,17 +96,27 @@ fn notify(title: &str, body: &str) {
     });
 }
 
-/// 接続成功など、明示的に分類した通常通知だけを設定で抑制する。
-/// 失敗・切断・警告は従来のnotifyを直接呼び、必ず表示する。
-pub(crate) fn notify_connection(title: &str, body: &str) {
-    if desktop_settings::snapshot().notify_connection {
-        notify(title, body);
+/// Silenceable notification categories. Anything else goes through `notify` and is always shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Notice {
+    Transfer,
+    Clipboard,
+    Connection,
+    Update,
+}
+
+pub(crate) fn notice_enabled(kind: Notice) -> bool {
+    match kind {
+        Notice::Transfer => NOTIFY_TRANSFER.load(Ordering::Relaxed),
+        Notice::Clipboard => NOTIFY_CLIPBOARD.load(Ordering::Relaxed),
+        Notice::Connection => NOTIFY_CONNECTION.load(Ordering::Relaxed),
+        Notice::Update => NOTIFY_UPDATE.load(Ordering::Relaxed),
     }
 }
 
-/// 転送が欠けずに成功した通常通知用。部分失敗・スキップ・警告には使わない。
-pub(crate) fn notify_transfer(title: &str, body: &str) {
-    if desktop_settings::snapshot().notify_transfer {
+/// Post a notification of a category the user may have turned off.
+pub(crate) fn notify_as(kind: Notice, title: &str, body: &str) {
+    if notice_enabled(kind) {
         notify(title, body);
     }
 }
@@ -606,7 +620,7 @@ pub fn send_msg_reported(msg: &Msg) -> bool {
 }
 /// 表示用のリリースバージョン(設定ウィンドウ等)
 pub const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
-const BUILD_ID: &str = "build-20261016-132547-200c41b";
+const BUILD_ID: &str = "build-20261028-160758-467725a";
 
 /// ロックを取得できない場合は起動しない。保持する File は main の寿命まで生きる。
 fn acquire_instance_lock() -> std::io::Result<std::fs::File> {
@@ -971,7 +985,10 @@ fn main() {
             *ACTIVE_PEER.lock().unwrap_or_else(|e|e.into_inner()) = 1; // タブレットを見ている想定
         }
         if gui::start() {
-            gui::SHOW_AT_START.store(true, Ordering::Relaxed);
+            // --preview-tray checks the menu bar popover alone (the settings window would close it)
+            if !args.iter().any(|a| a == "--preview-tray") {
+                gui::SHOW_AT_START.store(true, Ordering::Relaxed);
+            }
             unsafe { gui::run_app() };
         }
         return;
@@ -1126,6 +1143,34 @@ fn main() {
             EDGE_TAPS.store(t, Ordering::Relaxed);
         }
     }
+    // 押し抜け越境(既定)。KNIT_EDGE_MODE=taps で従来の「境界に N 回当てる」方式へ戻す
+    if let Some(m) = envutil::get("KNIT_EDGE_MODE") {
+        if m.eq_ignore_ascii_case("taps") {
+            EDGE_PUSH.store(false, Ordering::Relaxed);
+        }
+    }
+    if let Some(v) = envutil::get("KNIT_EDGE_PUSH_PX").and_then(|v| v.parse::<f64>().ok()) {
+        set_edge_push_px_env(v);
+    }
+    if envutil::get("KNIT_CARRY").as_deref() == Some("0") {
+        EDGE_CARRY.store(false, Ordering::Relaxed);
+    }
+    if let Some(v) = envutil::get("KNIT_ENTER_GUARD_MS").and_then(|v| v.parse::<u64>().ok()) {
+        ENTER_GUARD_MS.store(v.min(3000), Ordering::Relaxed);
+    }
+    if let Some(v) = envutil::get("KNIT_RETURN_GUARD_MS").and_then(|v| v.parse::<u64>().ok()) {
+        RETURN_GUARD_MS.store(v.min(5000), Ordering::Relaxed);
+    }
+    if let Some(v) = envutil::get("KNIT_MAC_GUARD_MS").and_then(|v| v.parse::<u64>().ok()) {
+        MAC_GUARD_MS.store(v.min(3000), Ordering::Relaxed);
+    }
+    // 実機で境界の手応えを調整するため、起動時に実効値を残す
+    eprintln!(
+        "[info] 境界越境: {} / 押し抜け {:.1}px / 入り位置の持ち込み {}",
+        if EDGE_PUSH.load(Ordering::Relaxed) { "押し抜け" } else { "到達回数" },
+        edge_push_px(),
+        if EDGE_CARRY.load(Ordering::Relaxed) { "ON" } else { "OFF" },
+    );
     if let Some(k) = envutil::get("KNIT_HOTKEY_KC").and_then(|v| v.parse::<i64>().ok()) {
         if (1..=127).contains(&k) {
             HOTKEY_KC.store(k, Ordering::Relaxed);
@@ -1243,6 +1288,7 @@ fn main() {
     let _ = TX.set(tx);
     let slot: Arc<Mutex<Option<secure::Writer>>> = Arc::new(Mutex::new(None));
     let _ = STREAM_SLOT.set(slot.clone());
+    power::start();
 
     // 単一の送信スレッド(チャネル→ストリーム差し替え方式)
     std::thread::spawn(move || {
@@ -1270,14 +1316,15 @@ fn main() {
                 // stability-report.sh が「復帰検知→再接続確立」の所要時間を集計できるよう
                 // 計測行を残す(スリープ検知のログ行自体には時刻の数値が無いため)
                 eprintln!(
-                    "[conn-metric] wake unix_ms={} slept_s={}",
+                    "[conn-metric] wake unix_ms={} slept_s={} source=clock",
                     crate::state::wall_ms(),
                     slept.as_secs()
                 );
-                drop_stream(&format!("スリープ復帰を検知({}秒)", slept.as_secs()));
-                BULK_LINK.clear();
-                // クライアントモードの再接続待機を飛ばして、すぐ張り直させる
-                WAKE.notify();
+                if power::clock_wake_needs_reconnect() {
+                    drop_stream(&format!("スリープ復帰を検知({}秒)", slept.as_secs()));
+                    BULK_LINK.clear();
+                    WAKE.notify();
+                }
             }
             match pending.take().map(Ok).unwrap_or_else(|| rx.recv_timeout(Duration::from_millis(200))) {
                 Ok(line) => {
@@ -1309,7 +1356,7 @@ fn main() {
                 log_check_at = std::time::Instant::now();
                 rotate_tmp_log();
             }
-            if ping_at.elapsed() >= Duration::from_secs(1) {
+            if ping_at.elapsed() >= knit_common::heartbeat::MAC_PING_INTERVAL {
                 ping_at = std::time::Instant::now();
                 // M03: 操作権の期限。WIN_MODE 中に pong が5秒途絶えたら、切断(15秒)を
                 // 待たずにカーソルを手元へ戻す。この1秒周期はサーバ役・クライアント役の
@@ -1326,7 +1373,9 @@ fn main() {
                 // 15 秒 pong が無ければ実質切断扱いでストリームを外す
                 // (TCP が生きていても相手プロセスが固まった場合を拾う。相手の
                 // 9 秒無通信判定より十分遅くして、ping の間隔揺れで切らないようにする)
-                if now_ms().saturating_sub(LAST_PONG_MS.load(Ordering::Relaxed)) > 15_000 {
+                if now_ms().saturating_sub(LAST_PONG_MS.load(Ordering::Relaxed))
+                    > knit_common::heartbeat::MAC_PONG_SILENCE.as_millis() as u64
+                {
                     drop_stream("pong が 15 秒途絶");
                     continue;
                 }
@@ -1487,6 +1536,7 @@ fn main() {
     if swept > 0 {
         eprintln!("[bulk] 前回の受信中ファイルの残骸を {swept} 件掃除しました");
     }
+    extend::start(port);
     spawn_role_threads(0);
 
     // 診断モード: 1秒ごとにモード/受信・送信カウント/実カーソル位置を記録。
@@ -2211,6 +2261,51 @@ mod boundary_tests {
         // 下配置: Windows の上端
         assert!(abs_edge_reached(3, 400.0, 0.0, w, h));
         assert!(!abs_edge_reached(3, 400.0, 1.9, w, h));
+    }
+
+    #[test]
+    fn fast_movement_does_not_reach_an_edge_before_the_cursor() {
+        let (w, h) = (1920.0, 1080.0);
+        // 幅 1920px の 30% を超える 600px の移動後も端には届かない。
+        for (dir, x, y, dx, dy) in [
+            (0, 900.0, 500.0, -600.0, 0.0),
+            (1, 1000.0, 500.0, 600.0, 0.0),
+            (2, 200.0, 300.0, 600.0, 600.0),
+            (3, 200.0, 780.0, 600.0, -600.0),
+        ] {
+            assert!(!abs_edge_reached(dir, x + dx, y + dy, w, h));
+        }
+        // 積算位置が端を越えても、実カーソルが手前なら切り替えない。
+        assert!(!boundary_crossed(-600.0, 1.0));
+    }
+
+    #[test]
+    fn abs_edge_requires_the_exact_clamp_boundary() {
+        let (w, h) = (1920.0, 1080.0);
+        for (dir, before, edge) in [
+            (0, (1.0, 500.0), (0.0, 500.0)),
+            (1, (1917.0, 500.0), (1918.0, 500.0)),
+            (2, (900.0, 1077.0), (900.0, 1078.0)),
+            (3, (900.0, 1.0), (900.0, 0.0)),
+        ] {
+            assert!(!abs_edge_reached(dir, before.0, before.1, w, h));
+            assert!(abs_edge_reached(dir, edge.0, edge.1, w, h));
+        }
+    }
+
+    #[test]
+    fn fast_diagonal_near_a_corner_only_reaches_the_configured_edge() {
+        let (w, h) = (1920.0, 1080.0);
+        // 左上付近へ斜めに大きく移動し、左端だけに到達する。
+        let (x, y) = (600.0 - 600.0, 601.0 - 600.0);
+        for dir in 0..4 {
+            assert_eq!(abs_edge_reached(dir, x, y, w, h), dir == 0);
+        }
+        // 右下付近でも、下端だけに到達する。
+        let (x, y) = (1317.0 + 600.0, 478.0 + 600.0);
+        for dir in 0..4 {
+            assert_eq!(abs_edge_reached(dir, x, y, w, h), dir == 2);
+        }
     }
 }
 

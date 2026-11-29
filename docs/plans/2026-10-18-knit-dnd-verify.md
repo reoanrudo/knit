@@ -162,7 +162,7 @@ Tier B の多重集合で**出現数の増減**まで見るのはこのため。
 使い方: python3 golden.py [git-rev]   -> /tmp/dndverify/ に baseline を書く
 rev 省略時は作業ツリーを読む。"""
 import re,os,sys,hashlib,subprocess,collections
-ROOT="~/knit"
+ROOT="/Users/taguchireo/Documents/八幡平市地域おこし協力隊/05_個人/knit"
 os.chdir(ROOT)
 REV=sys.argv[1] if len(sys.argv)>1 else None
 DIRS=["crates/mac/src","crates/common/src","crates/mac/tests","crates/common/tests"]
@@ -242,7 +242,7 @@ print("per-file:", " ".join(f"{k.split('/')[-1]}:{v}" for k,v in per.most_common
 **増分後の差分の取り方**(これを毎回そのまま走らせる)。
 
 ```bash
-cd "~/knit"
+cd "/Users/taguchireo/Documents/八幡平市地域おこし協力隊/05_個人/knit"
 V=<検証対象のコミット>          # 例 I1 のコミット
 python3 /tmp/dndverify/golden.py a3f9512   # 基準(不変)
 python3 /tmp/dndverify/golden.py $V        # 検証対象のコミット
