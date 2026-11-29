@@ -152,7 +152,9 @@ Mac は knit-mac の起動時、Windows は `.env` で指定する。
 | `KNIT_ALLOW_TS` | 0 | Tailscale(100.x)での受け入れ・接続を許可。既定は LAN・有線直結のみ(外出先からの遠隔操作は行わない運用) |
 | `KNIT_ALLOW_ANY` | 0 | 全アドレスでの受け入れを許可(信頼できるネットワークでのみ) |
 | `KNIT_MOUSE_MODE` | abs | マウス転送方式。`abs`=絶対位置(Macの速度感をそのまま再現、画面比率も自動補正)/`rel`=従来の相対移動 |
-| `KNIT_EDGE_TAPS` | 2 | 境界到達回数。2=`KNIT_DOUBLE_TAP_MS` 以内に続けて 2 回当てた時だけ切替(誤爆防止)。1=1 回で切替。切替は境界そのもの(距離 0)でのみ発火するため判定幅の env は存在しない(旧 `KNIT_EDGE_PX` は廃止) |
+| `KNIT_EDGE_TAPS` | 2 | 境界到達回数(`KNIT_EDGE_MODE=taps` の時だけ)。2=`KNIT_DOUBLE_TAP_MS` 以内に続けて 2 回当てた時だけ切替(誤爆防止)。1=1 回で切替。切替は境界そのもの(距離 0)でのみ発火するため判定幅の env は存在しない(旧 `KNIT_EDGE_PX` は廃止) |
+| `KNIT_EDGE_MODE` / `KNIT_EDGE_PUSH_PX` | push / 6 | 既定の押し抜け越境。境界で跳ね返さず、境界で無駄になった前方移動(`edge_overshoot`)を `KNIT_EDGE_PUSH_PX` ぶん積んだ瞬間に越える。押し抜いた距離は `carry_to_peer` で abs モードと同じ画面比率を掛いて入り位置に反映する(戻り側も同じ)。taps で旧方式 |
+| `KNIT_ENTER_GUARD_MS` / `KNIT_RETURN_GUARD_MS` / `KNIT_MAC_GUARD_MS` | 300 / 600 / 250 | 入り直後の戻り判定抑止 / 移り先の自動復帰猶予 / Mac 復帰後の再突入抑止。押し抜けでは入り位置が戻り辺から離れるため従来(600/1500/400)より短い |
 | `KNIT_CORNER_PX` | 0 | 四隅 N px 内では切替しない |
 | `KNIT_CTRL_APPS` | ターミナル系 | Windows 側。Mac の Control を Win キーではなく Ctrl として送るアプリ(実行ファイル名のカンマ区切り) |
 | `KNIT_GAME_MODE` | 1 | Windows 側。0 でゲームモード(カーソル閉じ込め時の相対移動への自動切替)を無効化 |

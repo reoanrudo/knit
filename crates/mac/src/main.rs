@@ -1143,6 +1143,34 @@ fn main() {
             EDGE_TAPS.store(t, Ordering::Relaxed);
         }
     }
+    // 押し抜け越境(既定)。KNIT_EDGE_MODE=taps で従来の「境界に N 回当てる」方式へ戻す
+    if let Some(m) = envutil::get("KNIT_EDGE_MODE") {
+        if m.eq_ignore_ascii_case("taps") {
+            EDGE_PUSH.store(false, Ordering::Relaxed);
+        }
+    }
+    if let Some(v) = envutil::get("KNIT_EDGE_PUSH_PX").and_then(|v| v.parse::<f64>().ok()) {
+        set_edge_push_px_env(v);
+    }
+    if envutil::get("KNIT_CARRY").as_deref() == Some("0") {
+        EDGE_CARRY.store(false, Ordering::Relaxed);
+    }
+    if let Some(v) = envutil::get("KNIT_ENTER_GUARD_MS").and_then(|v| v.parse::<u64>().ok()) {
+        ENTER_GUARD_MS.store(v.min(3000), Ordering::Relaxed);
+    }
+    if let Some(v) = envutil::get("KNIT_RETURN_GUARD_MS").and_then(|v| v.parse::<u64>().ok()) {
+        RETURN_GUARD_MS.store(v.min(5000), Ordering::Relaxed);
+    }
+    if let Some(v) = envutil::get("KNIT_MAC_GUARD_MS").and_then(|v| v.parse::<u64>().ok()) {
+        MAC_GUARD_MS.store(v.min(3000), Ordering::Relaxed);
+    }
+    // 実機で境界の手応えを調整するため、起動時に実効値を残す
+    eprintln!(
+        "[info] 境界越境: {} / 押し抜け {:.1}px / 入り位置の持ち込み {}",
+        if EDGE_PUSH.load(Ordering::Relaxed) { "押し抜け" } else { "到達回数" },
+        edge_push_px(),
+        if EDGE_CARRY.load(Ordering::Relaxed) { "ON" } else { "OFF" },
+    );
     if let Some(k) = envutil::get("KNIT_HOTKEY_KC").and_then(|v| v.parse::<i64>().ok()) {
         if (1..=127).contains(&k) {
             HOTKEY_KC.store(k, Ordering::Relaxed);
