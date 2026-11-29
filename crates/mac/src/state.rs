@@ -139,7 +139,7 @@ pub static EDGE_PUSH: AtomicBool = AtomicBool::new(true);
 /// 越えるために必要な押し付け距離 px(Mac 指点標。f64 を AtomicU64 ビットで保持)。
 /// 小さいほどシームが薄くなるが、端で停まる動作と区別できなくなる
 pub(crate) static EDGE_PUSH_PX: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(12.0f64.to_bits());
+    std::sync::atomic::AtomicU64::new(6.0f64.to_bits());
 /// 押し抜いた距離を相手画面の入り位置へ反映する(既定 ON)。`KNIT_CARRY=0` で無効化
 pub static EDGE_CARRY: AtomicBool = AtomicBool::new(true);
 /// Mac 側: 境界に押し付けている間の累積 px(f64 ビット)と最終押し付け時刻(ms)
