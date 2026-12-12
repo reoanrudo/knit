@@ -51,6 +51,12 @@ if [ -z "$SIGN_IDENTITY" ]; then
     SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
         | sed -n 's/.*"\(Knit Code Signing\)".*/\1/p' | head -1)
 fi
+# 自己署名の証明書は信頼を登録していないと find-identity -v に出ない(CI では
+# 登録しない)。証明書そのものが検索順のキーチェーンにあれば、名前で署名できる
+# (未信頼でも codesign は通り、--verify --deep --strict も通ることを確認済み)
+if [ -z "$SIGN_IDENTITY" ] && security find-certificate -c "Knit Code Signing" >/dev/null 2>&1; then
+    SIGN_IDENTITY="Knit Code Signing"
+fi
 NOTARY_PROFILE="${KNIT_NOTARY_PROFILE:-}"
 if [ -n "$SIGN_IDENTITY" ]; then
     echo "[package-mac] コード署名: $SIGN_IDENTITY"
