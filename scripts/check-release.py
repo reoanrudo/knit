@@ -31,7 +31,15 @@ def check_release(path):
         binary = {'macos-arm64': 'Knit.app/Contents/MacOS/Knit', 'windows-x64': 'knit-win.exe'}.get(platform)
         if not binary:
             raise ValueError('未対応の配布先です')
-        required = [binary, 'Knit.app/Contents/Info.plist', 'Knit.app/Contents/Resources/AppIcon.icns', 'README-Mac.txt'] if platform == 'macos-arm64' else [binary, 'app.ico', 'install.bat', 'uninstall.bat', 'run_knit.bat', 'run_knit.vbs', 'README-win.txt']
+        if platform == 'macos-arm64':
+            # LICENSE と THIRD_PARTY_NOTICES は .app 内(Resources)と配布物直下の両方に置く
+            required = [binary, 'Knit.app/Contents/Info.plist', 'Knit.app/Contents/Resources/AppIcon.icns',
+                        'Knit.app/Contents/Resources/LICENSE.txt', 'Knit.app/Contents/Resources/THIRD_PARTY_NOTICES.txt',
+                        'README-Mac.txt', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.txt']
+        else:
+            # WebView2Loader.dll が無いと設定画面(WebView2)が起動しない
+            required = [binary, 'app.ico', 'install.bat', 'uninstall.bat', 'run_knit.bat', 'run_knit.vbs',
+                        'README-win.txt', 'WebView2Loader.dll', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.txt']
         for file in required:
             if f'{root}/{file}' not in names:
                 raise ValueError(f'必須ファイルがありません: {file}')

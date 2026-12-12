@@ -24,14 +24,24 @@ impl ClipClock {
         Self { l: 0, c: 0, node }
     }
 
+    /// 論理時計を 1 進める。カウンタが u32 の上限に達したら次の l へ繰り上げる。
+    /// 登録済みの相手から l=u64::MAX, c=u32::MAX のスタンプが 1 行届くだけで
+    /// 受信スレッドが panic していたため、上限では飽和させる(以後は同じ値を
+    /// 返し続けるが、時計が止まるだけで受信は続く)
     fn increment(&mut self, c: u32) {
         if let Some(next) = c.checked_add(1) {
             self.c = next;
         } else {
-            self.l = self.l.checked_add(1).expect("論理時計が上限に達しました");
+            self.l = self.l.saturating_add(1);
             self.c = 0;
         }
     }
+
+    /// 相手の l をそのまま採ると、壊れた(または悪意のある)相手が
+    /// u64::MAX を送るだけでこちらの時計が固定され、以後のコピーが
+    /// 「古い」と判定される。物理時計 + 7 日を上限にして取り込む。
+    /// 7 日は「相手の時計が数日進んでいる」程度のずれを許す幅
+    const MAX_SKEW_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
     pub fn now(&mut self, pt: u64) -> ClipStamp {
         if pt > self.l {
@@ -46,12 +56,14 @@ impl ClipClock {
     pub fn observe(&mut self, remote: &ClipStamp, pt: u64) {
         let old_l = self.l;
         let old_c = self.c;
-        self.l = old_l.max(remote.l).max(pt);
-        if self.l == old_l && self.l == remote.l {
+        // 遠すぎる相手の l は現在時刻 + 7 日で頭打ちにする(採らない)
+        let remote_l = remote.l.min(pt.saturating_add(Self::MAX_SKEW_MS));
+        self.l = old_l.max(remote_l).max(pt);
+        if self.l == old_l && self.l == remote_l {
             self.increment(old_c.max(remote.c));
         } else if self.l == old_l {
             self.increment(old_c);
-        } else if self.l == remote.l {
+        } else if self.l == remote_l {
             self.increment(remote.c);
         } else {
             self.c = 0;
@@ -179,6 +191,55 @@ mod tests {
         };
         clock.observe(&remote, 50);
         assert!(clock.now(50) > remote);
+    }
+
+    /// 上限値のスタンプ(l=u64::MAX, c=u32::MAX)を観測しても panic せず、
+    /// 以後の now() が正常に進むこと。従来は checked_add の expect で
+    /// 受信スレッドが落ちていた(1 行送るだけで相手を停止させられた)
+    #[test]
+    fn boundary_stamps_saturate_without_panicking() {
+        let mut clock = ClipClock::new("a".into());
+        let pt = 1_700_000_000_000u64;
+        let extreme = ClipStamp {
+            l: u64::MAX,
+            c: u32::MAX,
+            node: "remote".into(),
+        };
+        clock.observe(&extreme, pt);
+        // 遠すぎる l は現在時刻 + 7 日で頭打ちにする(そのまま採らない)
+        let after = clock.now(pt);
+        assert!(
+            after.l < u64::MAX && after.l <= pt + ClipClock::MAX_SKEW_MS + 1,
+            "遠すぎる論理時刻をそのまま採らない: {after:?}"
+        );
+        // 以後も時計は進む(panic せず、単調であること)
+        let next = clock.now(pt);
+        assert!(next > after, "{after:?} < {next:?}");
+
+        // カウンタ上限そのもの: l を上限へ持っていっても panic しない
+        let mut maxed = ClipClock::new("b".into());
+        maxed.l = u64::MAX;
+        maxed.c = u32::MAX;
+        maxed.increment(u32::MAX);
+        assert_eq!(maxed.c, 0, "カウンタは折り返す");
+        let stamp = maxed.now(pt);
+        assert_eq!(stamp.l, u64::MAX, "l は飽和して止まる");
+        assert!(maxed.now(pt) > stamp, "停止しても c で単調に進む");
+    }
+
+    /// 時計が進んでいる相手の l は、7 日以内のずれなら受け入れる
+    /// (頭打ちが「正しい相手の時刻を捨てる」方向へ効きすぎないこと)
+    #[test]
+    fn observe_accepts_moderate_clock_skew() {
+        let mut clock = ClipClock::new("a".into());
+        let pt = 1_700_000_000_000u64;
+        let ahead = ClipStamp {
+            l: pt + 60 * 60 * 1000,
+            c: 0,
+            node: "remote".into(),
+        };
+        clock.observe(&ahead, pt);
+        assert!(clock.now(pt) > ahead, "1 時間進んだ相手は受け入れる");
     }
 
     #[test]

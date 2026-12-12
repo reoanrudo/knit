@@ -735,38 +735,35 @@ pub fn speaker_connect_mute(mode_on: bool) {
         let mut now: i32 = 0;
         let got = (vt.GetMute)(vol as *mut core::ffi::c_void, &mut now);
         if got >= 0 {
-            // ポイズン時も諦めない(リポジトリ標準の回復パターン。ミュートの
-            // 復元漏れは「切断しても音が出ない」形で残るため)
-            *SPK_WAS_MUTED.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((now != 0, dev_id.clone().unwrap_or_default()));
-            let hr = (vt.SetMute)(vol as *mut core::ffi::c_void, 1, std::ptr::null());
-            println!("[spk] 接続中ミュートを適用 (was_muted={})", now != 0);
-            // 異常終了(強制終了・電源断)に備えて、元状態をディスクへも退避する。
-            // 次回起動時に残留ミュートとして検知・復元する(main の起動処理)
-            let mut persisted = false;
-            if hr >= 0 {
+            // 退避記録(元の状態)は SetMute の前にディスクへ書く: 適用直後の
+            // 電源断・強制終了で記録が残らないと、次回起動でもミュートが戻らず
+            // 「音が出ない」まま残る。書けないときはミュートしない
+            //(復元手段を失うため。決定の意味は spkstate::apply_decision 参照)
+            let persisted =
                 match knit_common::spkstate::save(now != 0, dev_id.as_deref().unwrap_or("")) {
-                    Ok(()) => persisted = true,
-                    Err(e) => println!("[spk] 退避記録の書き込みに失敗: {e}"),
-                }
-            } else {
-                println!("[spk] SetMute 失敗 hr={hr:08x}(退避記録は書きません)");
-            }
-            match knit_common::spkstate::apply_decision(hr >= 0, persisted) {
-                knit_common::spkstate::ApplyDecision::Keep => {}
-                knit_common::spkstate::ApplyDecision::NotApplied => {}
-                knit_common::spkstate::ApplyDecision::Rollback => {
-                    // 退避記録を書けないままミュートすると、強制終了時にミュートが
-                    // 残留し復元手段を失う(スピーカーが恒久ミュート)。適用を
-                    // 取りやめて元の状態へ戻す
-                    let back = (vt.SetMute)(vol as *mut core::ffi::c_void, now, std::ptr::null());
-                    if back >= 0 {
-                        // 元に戻った: メモリ退避も破棄する(ミュートしていないため)
+                    Ok(()) => true,
+                    Err(e) => {
+                        println!("[spk] 退避記録を書けないため、ミュートを適用しません: {e}");
+                        false
+                    }
+                };
+            if persisted {
+                // ポイズン時も諦めない(リポジトリ標準の回復パターン。ミュートの
+                // 復元漏れは「切断しても音が出ない」形で残るため)
+                *SPK_WAS_MUTED.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((now != 0, dev_id.clone().unwrap_or_default()));
+                let hr = (vt.SetMute)(vol as *mut core::ffi::c_void, 1, std::ptr::null());
+                match knit_common::spkstate::apply_decision(hr >= 0, persisted) {
+                    knit_common::spkstate::ApplyDecision::Keep => {
+                        println!("[spk] 接続中ミュートを適用 (was_muted={})", now != 0);
+                    }
+                    // 適用できなかった: 書いた退避記録は「ミュートしていない」実態と
+                    // 食い違うため消す(次回起動の復元対象を残さない)
+                    knit_common::spkstate::ApplyDecision::NotApplied
+                    | knit_common::spkstate::ApplyDecision::Rollback => {
+                        println!("[spk] SetMute 失敗 hr={hr:08x}(退避記録を消します)");
+                        knit_common::spkstate::clear();
                         *SPK_WAS_MUTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        println!("[spk] 退避記録が書けないため、ミュート適用を取りやめました(接続中も鳴ります)");
-                    } else {
-                        // 戻しにも失敗: メモリ退避を残し、切断時の復元へ託す
-                        println!("[spk] SetMute(戻し) 失敗 hr={back:08x}(切断時に再度復元します)");
                     }
                 }
             }

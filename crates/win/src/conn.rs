@@ -12,7 +12,7 @@ use crate::xfer::{BULK_LINK, RX_BYTES, RX_DRAG};
 use knit_common::proto::{compatible, decode, encode, safe_peer_name, Msg, VERSION};
 use knit_common::secure;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::process::exit;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -23,6 +23,15 @@ static LAST_CONNECTED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static DISCONNECTED_SINCE_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static NEXT_RETRY_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 前回の周回で本体セッションまで進めた候補(次の並べ替えで先頭へ置く)。
+/// LAN 発見は無認証の UDP 応答なので、応答順ではなく「認証できた実績」を優先する
+static LAST_AUTHED: std::sync::Mutex<Option<IpAddr>> = std::sync::Mutex::new(None);
+/// 認証に失敗した候補と、末尾へ回す期限(単調時計の ms)。プロセス内だけの記録で、
+/// 期限が切れれば自然に候補へ戻る(除外はしない)
+static FAILED_UNTIL: std::sync::Mutex<Vec<(IpAddr, u64)>> = std::sync::Mutex::new(Vec::new());
+/// 1 周回で同時に繋ぎに行く候補の本数。却下されたときに次の候補を試せるだけ確保する
+const CANDIDATES_PER_ROUND: usize = 4;
 
 pub(crate) static CONNECTION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -148,6 +157,13 @@ fn lan_promotion_watch_loop(port: u16, token: String) {
         }
         next_seek = Instant::now() + Duration::from_secs(30);
         if let Some(ip) = knit_common::discover::seek_first_lan(port, &token) {
+            // 直近に失敗した(確定/一時的のどちらでも)相手へは張り替えない:
+            // なりすましの応答者が同じ room を返すだけで、30 秒毎に本線を
+            // 切らされる。一時的な失敗の記録は 2 分で自然に解ける
+            if recently_failed(&failed_snapshot(), ip, now_ms()) {
+                println!("[conn] LAN 直の発見({ip})は直近に接続で失敗した相手のため見送ります");
+                continue;
+            }
             println!("[conn] LAN 直の相手を発見({ip})。経路昇格のため張り替えます");
             if let Some(tx) = WTX.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 let _ = tx.send(MAIN_SHUTDOWN.to_string());
@@ -179,6 +195,148 @@ pub(crate) fn peer_ip() -> Option<std::net::IpAddr> {
     *PEER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// ---------- 候補の並べ替えと却下の記録(S1) ----------
+// LAN 発見は無認証の UDP 応答のため、同じ room を返す機器が 24900 で待つだけで
+// 毎回先頭に選ばれ得る。認証できない候補は期限つきで末尾へ回し、同じ周回でも
+// 次の候補を試す(正規の相手へ永久に繋がらない状態をなくす)
+
+fn last_authed() -> Option<IpAddr> {
+    *LAST_AUTHED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 失敗記録の写し(並べ替えと LAN 昇格監視へ渡す。ロックを持ち出さない)
+fn failed_snapshot() -> Vec<(IpAddr, u64)> {
+    FAILED_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// 却下した候補を末尾へ回す時間。なりすましの応答者を毎周回の先頭で試し続け
+/// ないための冷却。**確定した認証失敗**は長く、スリープ復帰直後の読み取り
+/// タイムアウトのような**一時的な失敗**は短くする(正規の相手の一度の揺らぎで
+/// LAN 側が 10 分間も候補の末尾／昇格見送りにならないように)
+const AUTH_FAIL_COOLDOWN_MS: u64 = 10 * 60 * 1000;
+const TRANSIENT_FAIL_COOLDOWN_MS: u64 = 2 * 60 * 1000;
+
+/// 候補を却下した理由の区分。冷却時間が変わるため、ハンドシェイク段の失敗を
+/// ここへ落としてから記録する
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RejectKind {
+    /// 確定した認証失敗(相手の鍵が違う・hello_ok が不正/大きすぎる)
+    Auth,
+    /// 一時的な失敗(読み取りタイムアウト・EOF・切断・書き込み失敗など)
+    Transient,
+}
+
+impl RejectKind {
+    /// この候補を末尾へ回す時間(純関数)
+    fn cooldown_ms(self) -> u64 {
+        match self {
+            RejectKind::Auth => AUTH_FAIL_COOLDOWN_MS,
+            RejectKind::Transient => TRANSIENT_FAIL_COOLDOWN_MS,
+        }
+    }
+
+    /// ログ用の区分名(IP とこの名前だけを出し、トークン等は載せない)
+    fn label(self) -> &'static str {
+        match self {
+            RejectKind::Auth => "確定した認証失敗",
+            RejectKind::Transient => "一時的な失敗",
+        }
+    }
+}
+
+/// ハンドシェイク段の I/O エラーを却下の区分へ落とす(純関数)。
+/// `PermissionDenied` だけが「相手の鍵が違う」= 確定した認証失敗で、
+/// タイムアウト・EOF・切断・その他は一時的な失敗として短く冷却する
+fn classify_io_error(kind: std::io::ErrorKind) -> RejectKind {
+    if kind == std::io::ErrorKind::PermissionDenied {
+        RejectKind::Auth
+    } else {
+        RejectKind::Transient
+    }
+}
+
+/// hello_ok の検査で見つかった不備
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelloOkFault {
+    /// 行が届く前に切れた(EOF)
+    Eof,
+    /// 行長の上限を超えた
+    TooLarge,
+    /// HelloOk として解釈できない
+    Invalid,
+}
+
+/// hello_ok の不備を却下の区分へ落とす(純関数)。行が来る前の切断は一時的な
+/// 失敗、内容が HelloOk でない・大きすぎるは確定した認証失敗(トークンが
+/// 合っていても相手が別物)として長く冷却する
+fn reject_for_hello_ok(fault: HelloOkFault) -> RejectKind {
+    match fault {
+        HelloOkFault::Eof => RejectKind::Transient,
+        HelloOkFault::TooLarge | HelloOkFault::Invalid => RejectKind::Auth,
+    }
+}
+
+/// ip が「期限が切れていない失敗記録」を持つか(純関数)
+fn recently_failed(failed: &[(IpAddr, u64)], ip: IpAddr, now_ms: u64) -> bool {
+    failed.iter().any(|(i, until)| *i == ip && now_ms < *until)
+}
+
+/// 失敗記録へ 1 件足す(純関数)。期限切れを落とし、同じ IP の記録は
+/// 「残りの冷却が長い方」を残す(短い一時的失敗で長い冷却を縮めない)
+fn record_failure(
+    failed: &mut Vec<(IpAddr, u64)>,
+    ip: IpAddr,
+    now_ms: u64,
+    kind: RejectKind,
+) {
+    failed.retain(|(_, until)| *until > now_ms);
+    let until = now_ms + kind.cooldown_ms();
+    match failed.iter_mut().find(|(i, _)| *i == ip) {
+        Some(entry) => entry.1 = entry.1.max(until),
+        None => failed.push((ip, until)),
+    }
+}
+
+/// 却下した候補を期限つきで記憶する(次の周回の並べ替えで末尾へ回す)
+fn note_rejected(ip: IpAddr, kind: RejectKind) {
+    let mut failed = FAILED_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    record_failure(&mut failed, ip, now_ms(), kind);
+}
+
+/// 本体セッションまで進めた候補を記憶する(次の周回の先頭へ置く)
+fn note_authenticated(ip: IpAddr) {
+    *LAST_AUTHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(ip);
+    // 失敗記録が残っていると先頭へ置けなくなるため、成功した相手の記録は消す
+    let now = now_ms();
+    FAILED_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(i, until)| *i != ip && *until > now);
+}
+
+/// 繋がった候補を候補の優先順位で並べ替える(純関数)。reachable_many は
+/// 「繋がった順」で返すが、先に繋がった相手が正規の相手とは限らないため、
+/// 順位は order_candidates が決めた候補の並びで決める。候補に無い相手は
+/// 捨てずに末尾へ回す
+fn prioritize_connected<C>(
+    addrs: &[SocketAddr],
+    connected: Vec<(C, SocketAddr)>,
+) -> Vec<(C, SocketAddr)> {
+    let rank = |a: &SocketAddr| {
+        addrs
+            .iter()
+            .position(|x| x == a)
+            .unwrap_or(usize::MAX)
+    };
+    let mut connected = connected;
+    // sort_by_key は安定なので、同じ順位なら繋がった順のまま
+    connected.sort_by_key(|(_, a)| rank(a));
+    connected
+}
+
 /// 接続モード(既定): 候補(KNIT_HOST のカンマ区切り)へ同時に接続を試み、
 /// 最初に繋がった経路を使う。切断は指数バックオフ+フルジッターで再接続し、
 /// 電源イベント(WAKE)で待機を飛ばしてすぐ再試行する
@@ -197,7 +355,7 @@ pub(crate) fn client_loop(hosts: Option<String>, port: u16, token: &str, w: i32,
     loop {
         let addrs = knit_common::connect::resolve(hosts.as_deref(), port, token);
         if addrs.is_empty() {
-            // 候補が空なら first_reachable を呼ばない(スレッド 0 のまま 3.5 秒待つだけの
+            // 候補が空ならダイヤルしない(スレッド 0 のまま 3.5 秒待つだけの
             // 無駄。発見 600ms と合算して再接続が遅れる)
             println!(
                 "[conn] 接続先が見つかりません(LAN の相手を発見できず KNIT_HOST の候補も空です)"
@@ -207,33 +365,50 @@ pub(crate) fn client_loop(hosts: Option<String>, port: u16, token: &str, w: i32,
             WAKE.sleep(delay);
             continue;
         }
+        // 前回認証できた相手を先頭、最近認証に失敗した相手を末尾へ回す。
+        // 並びは「繋ぎに行く順」であり、繋がった順(速い順)とは別物として扱う
+        let addrs = knit_common::connect::order_candidates(
+            addrs,
+            last_authed(),
+            &failed_snapshot(),
+            now_ms(),
+        );
         let t0 = Instant::now();
-        match knit_common::connect::first_reachable(&addrs, Duration::from_secs(3)) {
-            Some((s, a)) => {
+        let connected = knit_common::connect::reachable_many(
+            &addrs,
+            Duration::from_secs(3),
+            CANDIDATES_PER_ROUND,
+        );
+        if connected.is_empty() {
+            println!("[conn] failed: どの接続先にも繋がりません");
+        } else {
+            // 繋がった順ではなく候補の優先順位で試す: 先に繋がった相手が
+            // 正規の相手とは限らない(LAN 発見の応答は無認証)
+            let mut rest: std::collections::VecDeque<_> =
+                prioritize_connected(&addrs, connected).into();
+            while let Some((stream, a)) = rest.pop_front() {
                 println!("[conn] connected ({a}) in {}ms", t0.elapsed().as_millis());
-                *PEER.lock().unwrap_or_else(|e| e.into_inner()) = Some(a.ip());
-                *crate::tray::HOST_NOW
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = a.ip().to_string();
-                // 起動一発目は LAN 発見が間に合わず Tailscale へ落ちることがある
-                //(発見は 600ms で諦めるため)。Tailscale 接続の間は 30 秒毎に LAN を
-                // 探し直し、見つかれば本線を張り直して次の再接続で LAN 直へ昇格する
-                if knit_common::net::is_tailscale(a.ip()) {
-                    // 監視は lan_promotion_watch_loop(単一の常駐スレッド)が担い、
-                    // ここでは世代の発行だけ行う。旧実装は接続のたびにスレッドを
-                    // spawn するため、Tailscale 経路の再接続を重ねるほど監視が
-                    // 並走した(世代が変わると古い監視は自然終了する)
-                    LAN_WATCH.begin();
+                let attempt = client_attempt(stream, a, &mut rest, token, w, h);
+                if attempt.try_next() {
+                    // 認証まで進めなかった候補を記録し、同じ周回で次を試す。
+                    // 冷却時間は却下の区分で決まる(確定した認証失敗だけ長い)。
+                    // PEER / HOST_NOW / LAN 昇格監視は、実際にセッションを
+                    // 始めた候補にだけ更新する(client_attempt 側)
+                    if let Attempt::Rejected(kind) = &attempt {
+                        note_rejected(a.ip(), *kind);
+                    }
+                    continue;
                 }
-                // TCP だけ繋がる相手(LAN 発見で拾った旧版・別トークンの応答者)はハンドシェイクで
-                // 失敗する。セッション失敗まで backoff をリセットすると高頻度の無限再試行に
-                // なるため、リセットはセッションが最後まで成功した時のみ
-                match client_session(s, token, w, h) {
-                    Ok(()) => backoff.reset(),
-                    Err(e) => println!("[disc] {e}"),
+                if let Attempt::Served(result) = attempt {
+                    // バックオフのリセットはセッションが最後まで成功した時だけ
+                    //(TCP だけ繋がる相手で高頻度の無限再試行にならないように)
+                    match result {
+                        Ok(()) => backoff.reset(),
+                        Err(e) => println!("[disc] {e}"),
+                    }
+                    break;
                 }
             }
-            None => println!("[conn] failed: どの接続先にも繋がりません"),
         }
         let delay = backoff.next_delay();
         NEXT_RETRY_AT_MS.store(now_ms() + delay.as_millis() as u64, Ordering::Relaxed);
@@ -415,7 +590,7 @@ pub(crate) fn server_loop(token: &str, port: u16, w: i32, h: i32) {
         RTT_MS.store(0, Ordering::Relaxed);
         *WTX.lock().unwrap_or_else(|e| e.into_inner()) = None;
         BULK_LINK.clear();
-        // サーバー側の切断でも受信表示を解く(client_session 側と同一の後始末)
+        // サーバー側の切断でも受信表示を解く(run_client_session と同一の後始末)
         *RX_DRAG.lock().unwrap_or_else(|e| e.into_inner()) = None;
         RX_BYTES.store(0, Ordering::Relaxed);
         speaker_disconnect_if_audio_down();
@@ -423,16 +598,65 @@ pub(crate) fn server_loop(token: &str, port: u16, w: i32, h: i32) {
     }
 }
 
-/// 接続モード(既定)のセッション: hello 送信 → hello_ok 受信 → 本体セッション
-fn client_session(stream: TcpStream, token: &str, w: i32, h: i32) -> std::io::Result<()> {
+/// 候補 1 本の試行結果。ハンドシェイク段の失敗(却下)と本体セッションの
+/// 終了を型で区別する: 却下は同じ周回で次の候補へ、セッション終了は周回の終わり
+enum Attempt {
+    /// ハンドシェイク段で落ちた候補。冷却時間が変わるため理由の区分を持つ
+    Rejected(RejectKind),
+    /// 本体セッションまで進んで終了した(戻り値はセッションの終わり方)
+    Served(std::io::Result<()>),
+}
+
+impl Attempt {
+    /// 同じ周回で次の候補を試すか(却下のときだけ true)。
+    /// 本体セッションまで進んだ候補は、終わり方がどうであれこの周回の相手
+    fn try_next(&self) -> bool {
+        matches!(self, Attempt::Rejected(_))
+    }
+}
+
+/// 1 候補を試す。ハンドシェイク+hello_ok の段で落ちたら候補を却下して戻り、
+/// 通れば本体セッションを終了まで見届ける。セッションが始まった時点で、
+/// まだ試していない候補の接続(`rest`)は閉じる(相手側に待ちを残さない)
+fn client_attempt(
+    stream: TcpStream,
+    addr: SocketAddr,
+    rest: &mut std::collections::VecDeque<(TcpStream, SocketAddr)>,
+    token: &str,
+    w: i32,
+    h: i32,
+) -> Attempt {
+    let (pre, writer) = match client_handshake(stream, token, w, h) {
+        Ok(x) => x,
+        Err((kind, why)) => {
+            println!(
+                "[conn] {addr} を却下({}): {why}。次の候補を試します",
+                kind.label()
+            );
+            return Attempt::Rejected(kind);
+        }
+    };
+    rest.clear();
+    Attempt::Served(run_client_session(pre, writer, token, addr))
+}
+
+/// ハンドシェイク+hello_ok まで(この段の失敗は「候補の却下」として扱う)。
+/// 失敗は `RejectKind` で「確定した認証失敗」と「一時的な失敗」に分け、
+/// 呼び出し側が冷却時間を変えられるようにする
+fn client_handshake(
+    stream: TcpStream,
+    token: &str,
+    w: i32,
+    h: i32,
+) -> Result<(BufReader<secure::Reader>, secure::Writer), (RejectKind, String)> {
     stream.set_nodelay(true).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
     // 暗号化ハンドシェイクと hello_ok 待ちに期限を切る(Mac が accept 後に応答しない場合に
     // 再接続ループへ戻れるように)。本体の受信タイムアウトは session で設定し直す
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     let (r, mut writer) = secure::connect(stream, token, b"knit-main").map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
+        (
+            classify_io_error(e.kind()),
             format!("暗号化ハンドシェイク失敗: {e}(トークン不一致の可能性)"),
         )
     })?;
@@ -447,20 +671,36 @@ fn client_session(stream: TcpStream, token: &str, w: i32, h: i32) -> std::io::Re
     });
     writer
         .write_all(hello.as_bytes())
-        .and_then(|_| writer.flush())?;
+        .and_then(|_| writer.flush())
+        .map_err(|e| (classify_io_error(e.kind()), format!("hello を送れません: {e}")))?;
     // hello_ok と後続(Cfg 等)を同じ受信器で読む。旧実装は hello_ok 用と本体用で
     // BufReader を別々に作り、直後に届いた Cfg を前者のバッファに取り残して失っていた。
     // 読み取りは待受側(handshake_and_hello)と同じ行長上限付きにする
     let mut pre = BufReader::new(r);
     let mut line = String::new();
-    {
+    let read = {
         use std::io::Read;
-        (&mut pre).take(MAX_LINE + 1).read_line(&mut line)?;
+        (&mut pre)
+            .take(MAX_LINE + 1)
+            .read_line(&mut line)
+            .map_err(|e| {
+                (
+                    classify_io_error(e.kind()),
+                    format!("hello_ok を受け取れません: {e}"),
+                )
+            })?
+    };
+    // 0 バイト=行が届く前の切断。鍵は合っていたので一時的な失敗として扱う
+    if read == 0 {
+        return Err((
+            reject_for_hello_ok(HelloOkFault::Eof),
+            "hello_ok の前に切断されました".into(),
+        ));
     }
     if line.len() as u64 > MAX_LINE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "hello_ok too large",
+        return Err((
+            reject_for_hello_ok(HelloOkFault::TooLarge),
+            "hello_ok too large".into(),
         ));
     }
     match decode(line.trim()) {
@@ -488,12 +728,39 @@ fn client_session(stream: TcpStream, token: &str, w: i32, h: i32) -> std::io::Re
             );
         }
         _ => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid hello_ok",
+            return Err((
+                reject_for_hello_ok(HelloOkFault::Invalid),
+                "invalid hello_ok".into(),
             ))
         }
     }
+    Ok((pre, writer))
+}
+
+/// 本体セッション: セッションを始めた候補の記録(経路・相手・LAN 昇格監視)を
+/// 更新してから本体へ入り、切断の後始末まで行う。PEER / HOST_NOW / LAN 昇格監視を
+/// 更新するのは、実際にここへ到達した候補(認証できた相手)だけ
+fn run_client_session(
+    pre: BufReader<secure::Reader>,
+    writer: secure::Writer,
+    token: &str,
+    addr: SocketAddr,
+) -> std::io::Result<()> {
+    *PEER.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr.ip());
+    *crate::tray::HOST_NOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = addr.ip().to_string();
+    // 起動一発目は LAN 発見が間に合わず Tailscale へ落ちることがある
+    //(発見は 600ms で諦めるため)。Tailscale 接続の間は 30 秒毎に LAN を
+    // 探し直し、見つかれば本線を張り直して次の再接続で LAN 直へ昇格する
+    if knit_common::net::is_tailscale(addr.ip()) {
+        // 監視は lan_promotion_watch_loop(単一の常駐スレッド)が担い、
+        // ここでは世代の発行だけ行う。旧実装は接続のたびにスレッドを
+        // spawn するため、Tailscale 経路の再接続を重ねるほど監視が
+        // 並走した(世代が変わると古い監視は自然終了する)
+        LAN_WATCH.begin();
+    }
+    note_authenticated(addr.ip());
     mark_connected();
     registration_authenticated(token);
     audio::speaker_connect_mute(SPK_MUTE_MODE.load(Ordering::Relaxed));
@@ -567,5 +834,120 @@ mod peer_display_tests {
         // 実名が「端末」でもそのまま(空欄ではないので汎用名へ落とさない)
         set_name("端末");
         assert_eq!(peer_display(), "端末");
+    }
+}
+
+#[cfg(test)]
+mod candidate_round_tests {
+    use super::{
+        classify_io_error, prioritize_connected, recently_failed, record_failure,
+        reject_for_hello_ok, Attempt, HelloOkFault, RejectKind, AUTH_FAIL_COOLDOWN_MS,
+        TRANSIENT_FAIL_COOLDOWN_MS,
+    };
+    use std::io::ErrorKind;
+    use std::net::{IpAddr, SocketAddr};
+
+    fn sa(last: u8) -> SocketAddr {
+        SocketAddr::from(([10, 0, 0, last], 24900))
+    }
+
+    /// 繋がった順ではなく候補の優先順位で試す: LAN 発見の応答は無認証のため、
+    /// 速く繋がった相手(なりすまし)が正規の相手とは限らない
+    #[test]
+    fn connected_candidates_are_ordered_by_candidate_priority() {
+        let addrs = vec![sa(1), sa(2), sa(3)];
+        // 繋がった順は 3 → 1 → 2 でも、試す順は候補の並び(1 → 2 → 3)
+        let connected = vec![("third", sa(3)), ("first", sa(1)), ("second", sa(2))];
+        assert_eq!(
+            prioritize_connected(&addrs, connected),
+            vec![("first", sa(1)), ("second", sa(2)), ("third", sa(3))]
+        );
+        // 候補に無い相手は捨てずに末尾へ回す
+        let extra = SocketAddr::from(([10, 0, 0, 9], 24900));
+        assert_eq!(
+            prioritize_connected(&[sa(1)], vec![("extra", extra), ("one", sa(1))]),
+            vec![("one", sa(1)), ("extra", extra)]
+        );
+    }
+
+    /// 却下(ハンドシェイク段の失敗)だけ次の候補へ進む。セッションまで
+    /// 進んだ候補は、終わり方がどうであれこの周回の相手として確定する
+    #[test]
+    fn only_a_rejected_candidate_falls_through_to_the_next_one() {
+        assert!(Attempt::Rejected(RejectKind::Auth).try_next());
+        assert!(Attempt::Rejected(RejectKind::Transient).try_next());
+        assert!(!Attempt::Served(Ok(())).try_next());
+        assert!(!Attempt::Served(Err(std::io::Error::other("lost"))).try_next());
+    }
+
+    /// ハンドシェイク段の失敗の分類と冷却時間: 相手の鍵が違う
+    /// (PermissionDenied)は確定した認証失敗として 10 分、スリープ復帰直後の
+    /// 読み取りタイムアウト・EOF・切断などは一時的な失敗として 2 分。
+    /// hello_ok が不正・大きすぎるは確定、行が届く前の切断は一時的
+    #[test]
+    fn handshake_failures_are_classified_into_definite_or_transient() {
+        assert_eq!(classify_io_error(ErrorKind::PermissionDenied), RejectKind::Auth);
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::WouldBlock,
+            ErrorKind::WriteZero,
+            ErrorKind::Other,
+        ] {
+            assert_eq!(
+                classify_io_error(kind),
+                RejectKind::Transient,
+                "一時的な失敗として扱う: {kind:?}"
+            );
+        }
+        // hello_ok の不備(行が来る前の切断だけが一時的)
+        assert_eq!(reject_for_hello_ok(HelloOkFault::Eof), RejectKind::Transient);
+        assert_eq!(reject_for_hello_ok(HelloOkFault::TooLarge), RejectKind::Auth);
+        assert_eq!(reject_for_hello_ok(HelloOkFault::Invalid), RejectKind::Auth);
+        // 冷却時間の対応(確定=10 分 / 一時的=2 分)
+        assert_eq!(RejectKind::Auth.cooldown_ms(), AUTH_FAIL_COOLDOWN_MS);
+        assert_eq!(RejectKind::Transient.cooldown_ms(), TRANSIENT_FAIL_COOLDOWN_MS);
+        assert_eq!(AUTH_FAIL_COOLDOWN_MS, 10 * 60 * 1000);
+        assert_eq!(TRANSIENT_FAIL_COOLDOWN_MS, 2 * 60 * 1000);
+        assert!(TRANSIENT_FAIL_COOLDOWN_MS < AUTH_FAIL_COOLDOWN_MS);
+    }
+
+    /// 失敗の記録は期限つき: 期限内だけ「最近失敗した相手」とみなし、
+    /// 期限が切れれば元の候補へ戻る(除外はしない)。一時的な失敗は 2 分で
+    /// 解け、確定した認証失敗(10 分)を短い方で縮めない
+    #[test]
+    fn a_rejected_peer_is_deferred_only_until_the_cooldown_expires() {
+        let ip = IpAddr::from([10, 0, 0, 2]);
+        let mut failed = Vec::new();
+        // 確定した認証失敗 → 10 分
+        record_failure(&mut failed, ip, 1_000, RejectKind::Auth);
+        assert!(recently_failed(&failed, ip, 1_000));
+        assert!(recently_failed(&failed, ip, 1_000 + AUTH_FAIL_COOLDOWN_MS - 1));
+        assert!(!recently_failed(&failed, ip, 1_000 + AUTH_FAIL_COOLDOWN_MS));
+        // 別の IP は巻き込まない
+        assert!(!recently_failed(&failed, IpAddr::from([10, 0, 0, 3]), 1_000));
+        // 一時的な失敗(2 分)は長い冷却を縮めない(残りの長い方を残す)
+        record_failure(&mut failed, ip, 2_000, RejectKind::Transient);
+        assert_eq!(failed, vec![(ip, 1_000 + AUTH_FAIL_COOLDOWN_MS)]);
+        // 一時的な失敗だけなら 2 分で解ける
+        let mut transient = Vec::new();
+        record_failure(&mut transient, ip, 0, RejectKind::Transient);
+        assert!(recently_failed(&transient, ip, TRANSIENT_FAIL_COOLDOWN_MS - 1));
+        assert!(!recently_failed(&transient, ip, TRANSIENT_FAIL_COOLDOWN_MS));
+        // 期限切れの記録は捨てる
+        let other = IpAddr::from([10, 0, 0, 4]);
+        record_failure(
+            &mut failed,
+            other,
+            1_000 + AUTH_FAIL_COOLDOWN_MS,
+            RejectKind::Transient,
+        );
+        assert_eq!(
+            failed,
+            vec![(other, 1_000 + AUTH_FAIL_COOLDOWN_MS + TRANSIENT_FAIL_COOLDOWN_MS)]
+        );
     }
 }

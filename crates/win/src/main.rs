@@ -209,7 +209,7 @@ fn detach_if_console() {
 
 /// 表示用のリリースバージョン(ステータス窓等)
 pub const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
-const BUILD_ID: &str = "win-20261028-160839-467725a";
+const BUILD_ID: &str = "win-20261212-003115-820f7fc";
 
 static JUST_REGISTERED: AtomicBool = AtomicBool::new(false);
 fn registration_authenticated(_token: &str) {
@@ -441,8 +441,10 @@ fn main() {
     };
     // 早期 return はここまで。常駐に入る前に電力スロットリング解除と優先度の引き上げ(失敗は続行)
     power::tune_at_startup();
-    // 版18: 期限切れ(7日)の再開用部分ファイルを起動時に掃除する
-    let purged = knit_common::files::purge_expired_partials(&receive_dir(), 7 * 24 * 3600);
+    // 版18: 期限切れの再開用部分ファイルを起動時に掃除する。TTL は bulk の
+    // 受信開始時の定期掃除と同じ値を使う(片方だけ変わって掃除漏れが出ない)
+    let purged =
+        knit_common::files::purge_expired_partials(&receive_dir(), bulk::PARTIAL_TTL_SECS);
     if purged > 0 {
         eprintln!("[xfer] 期限切れの部分ファイルを {purged} 件掃除しました");
     }

@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
   pull_request:
+# このワークフローは読み取りだけで足りる(成果物の公開は release.yml 側)
+permissions:
+  contents: read
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -15,7 +18,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --exclude knit-win
+      # Cargo.lock が不整合なまま素通りし、リリース時の package-*.sh --locked で
+      # 初めて落ちるのを防ぐため、テストも --locked で回す
+      - run: cargo test --locked --workspace --exclude knit-win
       # 登録台帳の CLI e2e(HOME を一時領域へ向けるため実データを触らない)
       - name: registry CLI e2e
         run: bash scripts/verify-registry.sh
@@ -29,4 +34,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p knit-common -p knit-win
+      - run: cargo test --locked -p knit-common -p knit-win
+  win-cross:
+    # 配布する Windows 版は macos runner からのクロスビルドなので、実際に配る形を
+    # CI でも一度ビルドして壊れていないことを確かめる(手順は release.yml と同じ)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install mingw-w64
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p knit-win --target x86_64-pc-windows-gnu

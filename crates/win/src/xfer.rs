@@ -450,6 +450,11 @@ pub(crate) fn win_on_bulk(e: bulk::Event) {
             skipped,
             replaced,
             denied,
+            // disposable(中断時に消してよい「このバッチが新規に作った実体」)は
+            // Windows 側では使わない: 受信の中断は Event::Interrupted(件数のみ)
+            // で扱い、公開済みパスを消す処理が無いため。消す処理を足すときは
+            // 元からあった実体(Overwrite で再利用)を巻き込まないこと
+            disposable: _,
         } => {
             let _ = send_main_msg(&Msg::XferAck {
                 // Skip は「保存しなかったが受理した」ため accepted に数える

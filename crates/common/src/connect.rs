@@ -1,7 +1,7 @@
     //! 複数の接続候補(有線直結・LAN・Tailscale 等)へ同時に接続を試み、最初に
     //! 繋がったものを使う。遅延の小さい経路ほど早く繋がるため、自然に最速経路が選ばれ、
     //! 一つが使えなくなっても次回の接続で別経路へ切り替わる
-    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+    use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
     use std::time::Duration;
 
     /// 接続先手動指定(KNIT_HOST)の入力検証。カンマ区切りの各要素が IP アドレス
@@ -132,17 +132,89 @@
         }
     }
 
+    /// 複数の候補へ同時にダイヤルし、繋がった順に最大 limit 本を返す。
+    /// LAN 発見(無認証の UDP 応答)で悪意のある機器が先に選ばれても、認証に
+    /// 失敗した時点で残りの候補を順に試せるようにするための入口。
+    /// 全候補のダイヤルが終わったら(成功・失敗を問わず)timeout を待たずに戻る。
+    /// limit を超えた接続はここで閉じる(呼び出し側へ持ち出さない)
+    pub fn reachable_many(
+        addrs: &[SocketAddr],
+        timeout: Duration,
+        limit: usize,
+    ) -> Vec<(TcpStream, SocketAddr)> {
+        if limit == 0 || addrs.is_empty() {
+            return Vec::new();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        for a in addrs.iter().copied() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let stream = TcpStream::connect_timeout(&a, timeout).ok().map(|s| {
+                    crate::net::tune_tcp(&s);
+                    s
+                });
+                // 受信側が既に戻っていれば送信は失敗し、ここでソケットが閉じる
+                let _ = tx.send((stream, a));
+            });
+        }
+        // 送信側を手放す: 全候補が終われば recv が即座に Err を返す
+        drop(tx);
+        let deadline = std::time::Instant::now() + timeout + Duration::from_millis(500);
+        let mut finished = 0usize;
+        let mut got = Vec::new();
+        while finished < addrs.len() && got.len() < limit {
+            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(remain) {
+                Ok((Some(s), a)) => {
+                    finished += 1;
+                    got.push((s, a));
+                }
+                Ok((None, _)) => finished += 1,
+                // 期限切れ: 揃う前に timeout した分だけを返す
+                Err(_) => break,
+            }
+        }
+        got
+    }
+
+    /// 接続候補の試行順を決める。前回認証できたアドレスを先頭へ、認証に
+    /// 失敗した直後の相手(now_ms < until)は末尾へ移す。除外はしない
+    /// (時間が経てば末尾から自然に戻る)。期限切れの失敗記録は元の位置のまま。
+    /// 直前まで失敗していた相手を先頭へ戻さないことを優先する
+    pub fn order_candidates(
+        addrs: Vec<SocketAddr>,
+        last_authed: Option<IpAddr>,
+        failed_until: &[(IpAddr, u64)],
+        now_ms: u64,
+    ) -> Vec<SocketAddr> {
+        let is_failed = |a: &SocketAddr| {
+            failed_until
+                .iter()
+                .any(|(ip, until)| *ip == a.ip() && now_ms < *until)
+        };
+        let mut head = Vec::new();
+        let mut middle = Vec::new();
+        let mut tail = Vec::new();
+        for a in addrs {
+            if is_failed(&a) {
+                tail.push(a);
+            } else if Some(a.ip()) == last_authed {
+                head.push(a);
+            } else {
+                middle.push(a);
+            }
+        }
+        head.extend(middle);
+        head.extend(tail);
+        head
+    }
+
     pub fn first_reachable(
         addrs: &[SocketAddr],
         timeout: Duration,
     ) -> Option<(TcpStream, SocketAddr)> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        for a in addrs.iter().copied() {
-            let tx = tx.clone();
-            std::thread::spawn(move || dial(a, timeout, &tx));
-        }
-        drop(tx);
-        rx.recv_timeout(timeout + Duration::from_millis(500)).ok()
+        // 従来どおり「最初に繋がった 1 本」で戻る(limit=1 で同じ性質)
+        reachable_many(addrs, timeout, 1).into_iter().next()
     }
 
     /// 既知候補のダイヤルを LAN 発見へ僅かに道を譲る時間。LAN 内なら発見の応答は
@@ -245,6 +317,130 @@ mod tests {
             t.elapsed()
         );
         drop(stream);
+    }
+
+    /// 2 本のうち片方は accept を遅らせても、両方が「繋がった候補」として
+    /// 返ること(接続の成立は listen の backlog で決まり accept を待たない)。
+    /// 1 本しか返さない旧 first_reachable では、認証に失敗した時点で
+    /// 残りの正規の相手を試せなかった
+    #[test]
+    fn reachable_many_returns_every_connected_candidate() {
+        use std::net::TcpListener;
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_addr = second.local_addr().unwrap();
+        // 片方の accept を遅らせる(接続の成立順には影響しない)
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = second.accept();
+        });
+        std::thread::spawn(move || {
+            let _ = first.accept();
+        });
+
+        let started = std::time::Instant::now();
+        let got = reachable_many(&[first_addr, second_addr], Duration::from_secs(3), 8);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "accept を待たずに戻る: {:?}",
+            started.elapsed()
+        );
+        let mut addrs: Vec<SocketAddr> = got.iter().map(|(_, a)| *a).collect();
+        addrs.sort();
+        let mut want = vec![first_addr, second_addr];
+        want.sort();
+        assert_eq!(addrs, want, "両方の候補が返る");
+    }
+
+    /// limit を超えた接続は返さない(呼び出し側が握る本数を制限できる)
+    #[test]
+    fn reachable_many_honors_the_limit() {
+        use std::net::TcpListener;
+        let listeners: Vec<TcpListener> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        for l in &listeners {
+            let l = l.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let _ = l.accept();
+            });
+        }
+        let got = reachable_many(&addrs, Duration::from_secs(3), 2);
+        assert_eq!(got.len(), 2, "limit 本までしか返さない");
+        assert!(
+            got.iter().all(|(_, a)| addrs.contains(a)),
+            "返した相手は候補のいずれか: {got:?}"
+        );
+        // limit=0 はダイヤルしない
+        assert!(reachable_many(&addrs, Duration::from_secs(1), 0).is_empty());
+    }
+
+    /// 誰も待ち受けていないポートはスキップし、繋がった候補だけを返す。
+    /// 全候補のダイヤルが終わるため、timeout を待たずに戻る
+    #[test]
+    fn reachable_many_skips_closed_ports() {
+        use std::net::TcpListener;
+        let open = TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_addr = open.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let _ = open.accept();
+        });
+        let closed_addr = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = l.local_addr().unwrap();
+            drop(l); // 閉じた=確実に誰も待ち受けていない
+            a
+        };
+        let started = std::time::Instant::now();
+        let got = reachable_many(&[closed_addr, open_addr], Duration::from_secs(5), 8);
+        assert_eq!(got.len(), 1, "閉じたポートは返らない: {got:?}");
+        assert_eq!(got[0].1, open_addr);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "全滅側のダイヤル終了を待って戻る: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 候補の並べ替え: 前回認証できた相手を先頭、直前に失敗した相手は末尾。
+    /// 失敗記録は削除せず、期限が切れたものは元の位置に残す
+    #[test]
+    fn order_candidates_prefers_last_authed_and_defers_recent_failures() {
+        let a = |ip: [u8; 4]| SocketAddr::from((ip, 24900));
+        let addrs = vec![a([10, 0, 0, 1]), a([10, 0, 0, 2]), a([10, 0, 0, 3]), a([10, 0, 0, 4])];
+        let ip = |v: [u8; 4]| IpAddr::from(v);
+        // 10.0.0.2 は直前に失敗(now < until)、10.0.0.4 の失敗は期限切れ。
+        // 10.0.0.3 が前回認証できた相手
+        let ordered = order_candidates(
+            addrs.clone(),
+            Some(ip([10, 0, 0, 3])),
+            &[(ip([10, 0, 0, 2]), 2_000), (ip([10, 0, 0, 4]), 1_000)],
+            1_500,
+        );
+        assert_eq!(
+            ordered,
+            vec![a([10, 0, 0, 3]), a([10, 0, 0, 1]), a([10, 0, 0, 4]), a([10, 0, 0, 2])],
+            "先頭=前回認証・末尾=直前の失敗・期限切れは元の相対位置"
+        );
+        assert_eq!(ordered.len(), addrs.len(), "候補を削除しない");
+        // 前回認証の記録が無ければ並びはそのまま(失敗だけ末尾へ)
+        assert_eq!(
+            order_candidates(addrs.clone(), None, &[], 0),
+            addrs,
+            "記録が無ければ触らない"
+        );
+        // 直前まで失敗していた相手は、前回認証の記録があっても先頭にしない
+        assert_eq!(
+            order_candidates(
+                vec![a([10, 0, 0, 1]), a([10, 0, 0, 2])],
+                Some(ip([10, 0, 0, 2])),
+                &[(ip([10, 0, 0, 2]), 9_000)],
+                1_000,
+            ),
+            vec![a([10, 0, 0, 1]), a([10, 0, 0, 2])]
+        );
     }
 
     /// どの候補も繋がらず LAN 発見も空なら、connect の timeout(3 秒)を待たずに

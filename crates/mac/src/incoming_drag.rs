@@ -103,6 +103,44 @@ unsafe extern "C" {
     fn class_addProtocol(class: ID, protocol: ID) -> u8;
 }
 
+/// 予告IDと、そのバッチが新規に作った実体(中止・中断時に消してよい物)。
+/// 公開済みの一覧(`Incoming` が持つ paths)とは分けて持つ: Overwrite で元から
+/// あったファイル・フォルダを再利用した実体を、後片付けで巻き込まないため
+static DISPOSABLE: Mutex<Option<(u64, Vec<std::path::PathBuf>)>> = Mutex::new(None);
+
+/// 片付けてよい実体を選ぶ(純関数)。ID が一致するときだけ取り出して空にする。
+/// 一致しない予告の実体は消さない(別のバッチの物を巻き込まない)
+fn take_disposable_for(
+    entry: &mut Option<(u64, Vec<std::path::PathBuf>)>,
+    id: u64,
+) -> Vec<std::path::PathBuf> {
+    if entry.as_ref().is_some_and(|(owned, _)| *owned == id) {
+        entry.take().map(|(_, paths)| paths).unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+/// 未完了の片付け対象をすべて取り出す(純関数。接続断の後片付け用)
+fn take_all_disposable(
+    entry: &mut Option<(u64, Vec<std::path::PathBuf>)>,
+) -> Vec<std::path::PathBuf> {
+    entry.take().map(|(_, paths)| paths).unwrap_or_default()
+}
+
+fn take_disposable(id: u64) -> Vec<std::path::PathBuf> {
+    take_disposable_for(
+        &mut DISPOSABLE.lock().unwrap_or_else(|e| e.into_inner()),
+        id,
+    )
+}
+
+/// 片付け対象から外す(実体は消さない)。ドラッグとして渡し終えた後や、
+/// 実体を保存したままにする経路で使う
+fn forget_disposable(id: u64) {
+    let _ = take_disposable(id);
+}
+
 fn delete_received(files: Vec<std::path::PathBuf>) {
     for path in files {
         // 受信した空フォルダ(版 15)はディレクトリとして届くため、ファイルの
@@ -175,25 +213,38 @@ pub fn receive_failed_notice() -> &'static str {
     "ファイルを引き継げませんでした(離すタイミングによっては、ドラッグとして渡せないことがあります)。Windows 側のファイルはそのまま残っています。もう一度掴んでください"
 }
 
-pub fn receive(id: u64, paths: Vec<std::path::PathBuf>) {
+/// 大容量経路で届いた実体を、予告した掴みドラッグへ引き渡す。`disposable` は
+/// このバッチが新規に作った実体(引き継げなかったときだけ片付ける)。
+/// 戻り値は引き継げたか(XferAck の受理件数に使う)
+pub fn receive(
+    id: u64,
+    paths: Vec<std::path::PathBuf>,
+    disposable: Vec<std::path::PathBuf>,
+) -> bool {
     let result = INCOMING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .receive(id, paths);
     match result {
         Ok(()) => {
+            // 公開しただけでは消さない。消してよい実体だけをIDと結び付けて覚える
+            *DISPOSABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, disposable));
             eprintln!("[drag] win->mac ready {id}");
             clear_waiting(id); // 到着したので待ちの表示を終える
             send_msg(&Msg::DragReady { id });
+            true
         }
-        Err(paths) => {
+        Err(_) => {
             // 受け取ったが予告と結び付かない(件数不一致・予告なし・消化済み)。
             // **無言にしない**: この向きはユーザーが Mac を見ているので、
-            // 黙って消えると「掴んだファイルが消えた」と見える
-            delete_received(paths);
+            // 黙って消えると「掴んだファイルが消えた」と見える。
+            // 片付けるのはこのバッチが新規に作った実体だけ(Overwrite で元から
+            // あったファイル・フォルダの実体は残す)
+            delete_received(disposable);
             cancel(id);
             send_msg(&Msg::DragCancel { id });
             notify("Knit", receive_failed_notice());
+            false
         }
     }
 }
@@ -204,11 +255,13 @@ pub fn commit(id: u64) {
 
 pub fn cancel(id: u64) {
     clear_waiting(id);
-    let paths = INCOMING
+    // 公開済みの一覧(`Incoming` が返す paths)は消さない。消すのはこのバッチが
+    // 新規に作った実体だけ(Overwrite で元からあった物を巻き込まない)
+    INCOMING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .cancel(id);
-    delete_received(paths);
+    delete_received(take_disposable(id));
     let mut queued = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
     if *queued == Some(id) {
         *queued = None;
@@ -219,7 +272,11 @@ pub fn reset() {
     *WAITING.lock().unwrap_or_else(|e| e.into_inner()) = None;
     WAITING_SEEN_MS.store(0, Ordering::Relaxed);
     *COMMIT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    delete_received(INCOMING.lock().unwrap_or_else(|e| e.into_inner()).reset());
+    // 公開済みの一覧は消さず、このバッチが新規に作った実体だけを片付ける
+    INCOMING.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    delete_received(take_all_disposable(
+        &mut DISPOSABLE.lock().unwrap_or_else(|e| e.into_inner()),
+    ));
     // 接続が切れたら進行中のセッションも終わらせ、境界切替の抑制を解く。
     // AppKit操作はmainスレッドへ渡し、遅れる終了通知までsourceを保持する。
     if let Some(active) = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -590,7 +647,9 @@ pub unsafe extern "C" fn poll(_this: ID, _sel: SEL, _timer: ID) {
     };
     // 掴みドラッグの越境は押し抜け距離を持たない(境界で押したまま待って越える)
     if !crate::tap::return_from_peer(position, 0.0) {
-        delete_received(paths);
+        // commit 済みの実体のうち、片付けてよいのはこのバッチが新規に作った物だけ
+        // (Overwrite で元からあったファイル・フォルダは残す)
+        delete_received(take_disposable(id));
         cancel(id);
         send_msg(&Msg::DragCancel { id });
         return;
@@ -599,7 +658,11 @@ pub unsafe extern "C" fn poll(_this: ID, _sel: SEL, _timer: ID) {
     // Windows側掴みの検出基準と混ざって偽の「掴み検出」を起こす(実測)。
     // この押下の掴み検出はここで確定して終わらせる
     FILE_DRAG.lock().unwrap_or_else(|e| e.into_inner()).end();
-    if !begin(id, &paths, false) {
+    let started = begin(id, &paths, false);
+    // 実体は保存済み(渡せた・渡せなかったにかかわらず)。以後の後片付け
+    // (ドラッグ終了・切断)で消してはいけないため、対象から外す
+    forget_disposable(id);
+    if !started {
         cancel(id);
         send_msg(&Msg::DragCancel { id });
         notify(
@@ -747,7 +810,11 @@ mod waiting_tests {
         );
         set_waiting_for_test(99, 10);
         assert!(waiting_for_data().is_some());
-        receive(99, vec![std::path::PathBuf::from("/tmp/knit-arrived")]);
+        let _ = receive(
+            99,
+            vec![std::path::PathBuf::from("/tmp/knit-arrived")],
+            Vec::new(),
+        );
         assert!(waiting_for_data().is_none(), "到着で待ちが終わる");
     }
 
@@ -822,5 +889,97 @@ mod receive_failed_tests {
             .receive(55, vec![std::path::PathBuf::from("/tmp/only-one")]);
         assert!(got.is_err(), "件数が足りない受信は引き継がない(=通知の経路)");
         let _ = INCOMING.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    }
+}
+
+#[cfg(test)]
+mod disposable_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "knit-drag-disposable-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 片付け対象の選び方: ID が一致するときだけ取り出し、別のバッチの実体は
+    /// 残す。接続断(reset)は残りをすべて取り出す
+    #[test]
+    fn only_the_matching_batch_is_eligible_for_cleanup() {
+        let a = PathBuf::from("/tmp/a");
+        let b = PathBuf::from("/tmp/b");
+        let mut entry = Some((3u64, vec![a.clone(), b.clone()]));
+        assert!(
+            take_disposable_for(&mut entry, 4).is_empty(),
+            "別のバッチの実体は消さない"
+        );
+        assert!(entry.is_some(), "別のIDでは対象を保持する");
+        assert_eq!(take_disposable_for(&mut entry, 3), vec![a, b]);
+        assert!(entry.is_none(), "一致したら取り出して空にする");
+        assert!(
+            take_disposable_for(&mut entry, 3).is_empty(),
+            "同じ実体を二重に取り出さない"
+        );
+        let mut entry = Some((9u64, vec![PathBuf::from("/tmp/c")]));
+        assert_eq!(take_all_disposable(&mut entry), vec![PathBuf::from("/tmp/c")]);
+        assert!(entry.is_none());
+        assert!(take_all_disposable(&mut entry).is_empty());
+    }
+
+    /// 引き継げなかった受信は、このバッチが新規に作った実体だけを片付ける。
+    /// Overwrite で元からあった実体(disposable に無い)は残す
+    #[test]
+    fn a_discarded_carry_removes_only_the_files_this_batch_created() {
+        let _g = shared_state_lock();
+        let dir = temp_dir("discard");
+        let created = dir.join("created.txt");
+        let reused = dir.join("reused.txt");
+        std::fs::write(&created, b"new").unwrap();
+        std::fs::write(&reused, b"original").unwrap();
+        reset();
+        // 予告が無い受信=引き継げない(フリック離しで最も多い経路)
+        assert!(
+            !receive(9001, vec![created.clone(), reused.clone()], vec![created.clone()]),
+            "引き継げない"
+        );
+        assert!(!created.exists(), "このバッチが新規に作った実体は片付ける");
+        assert!(reused.exists(), "Overwrite で再利用した元の実体は残す");
+        assert_eq!(std::fs::read(&reused).unwrap(), b"original");
+        reset();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 中止は disposable だけを消す(公開済みでも元からあった実体は残す)
+    #[test]
+    fn cancelling_removes_only_the_files_this_batch_created() {
+        let _g = shared_state_lock();
+        let dir = temp_dir("cancel");
+        let created = dir.join("created.txt");
+        let reused = dir.join("reused.txt");
+        std::fs::write(&created, b"new").unwrap();
+        std::fs::write(&reused, b"original").unwrap();
+        reset();
+        assert!(
+            INCOMING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .offer(7, 2, 0.0),
+            "予告を作れる"
+        );
+        assert!(receive(
+            7,
+            vec![created.clone(), reused.clone()],
+            vec![created.clone()]
+        ));
+        cancel(7);
+        assert!(!created.exists(), "新規に作った実体は片付ける");
+        assert!(reused.exists(), "元からあった実体は消さない");
+        reset();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

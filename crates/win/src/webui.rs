@@ -258,10 +258,23 @@ unsafe fn resize(hwnd: HWND) {
     });
 }
 
+/// 解析できないメッセージをログへ出すときの抜粋。本文には解除パスワード
+/// (ロック解除の連動)が載り得るため、内容ではなく長さと先頭 32 バイト
+/// (16 進)だけを出す
+fn excerpt(bytes: &[u8]) -> String {
+    const HEAD: usize = 32;
+    let head: Vec<String> = bytes
+        .iter()
+        .take(HEAD)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{}バイト 先頭: {}", bytes.len(), head.join(" "))
+}
+
 /// ページから届いた JSON。1件ずつ処理し、必ず結果を返す(返さないと UI が固まる)
 fn on_message(text: &str) {
     let Ok(msg) = serde_json::from_str::<serde_json::Value>(text) else {
-        eprintln!("[webui] 読めないメッセージ: {text}");
+        eprintln!("[webui] 読めないメッセージ({})", excerpt(text.as_bytes()));
         return;
     };
     let id = msg["id"].as_u64().unwrap_or(0);
@@ -350,5 +363,24 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod message_log_tests {
+    use super::excerpt;
+
+    /// 解析できないメッセージは本文を出さない: 長さと先頭 32 バイトだけを出す
+    /// (ロック解除のパスワードが載り得るため)
+    #[test]
+    fn unparsable_messages_are_logged_without_the_body() {
+        let short = br#"{"cmd":"unlock","secret":"hunter2"}"#;
+        let out = excerpt(short);
+        assert!(out.starts_with(&format!("{}バイト", short.len())), "{out}");
+        assert!(!out.contains("hunter2"), "本文をそのまま出さない: {out}");
+        // 長い入力は先頭 32 バイトで切る
+        let long = vec![b'A'; 100];
+        let out = excerpt(&long);
+        assert_eq!(out.matches("41").count(), 32, "先頭 32 バイトだけ: {out}");
     }
 }

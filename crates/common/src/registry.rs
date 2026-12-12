@@ -363,8 +363,10 @@ impl DeviceRegistry {
     }
 
     /// 旧形式(単一共有トークン=master そのもの)での受付停止。
-    /// KNIT_TOKEN 運用での M2 相当。元に戻す操作は用意しない(全登録の初期化で
-    /// 初期状態に戻る)
+    /// KNIT_TOKEN 運用での M2 相当。停止は台帳(legacy_revoked)に永続し、
+    /// 元に戻す操作は用意しない。clear(全登録の初期化)は端末の登録だけを
+    /// 消し、この停止状態は戻さない(旧形式を再び開くには台帳ファイルの削除=
+    /// アプリ側の初期化が必要)
     pub fn revoke_legacy(&self) -> io::Result<()> {
         self.commit(|inner| {
             if inner.legacy_revoked {

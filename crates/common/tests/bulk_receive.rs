@@ -631,13 +631,25 @@ fn overwrite_policy_replaces_the_existing_file_and_counts_it() {
         .unwrap();
     let events = deliver_with(&wire, &dst, knit_common::files::Collision::Overwrite);
     assert_eq!(std::fs::read(dst.join("同名.txt")).unwrap(), b"new", "既存を置き換える");
-    let bulk::Event::Files { paths, replaced, renamed, failed, .. } = &events[0] else {
+    let bulk::Event::Files {
+        paths,
+        replaced,
+        renamed,
+        failed,
+        disposable,
+        ..
+    } = &events[0]
+    else {
         panic!("完了イベントが無い");
     };
     assert_eq!(*replaced, 1, "置き換えた件数を報告する");
     assert_eq!(*renamed, 0);
     assert!(failed.is_empty());
     assert_eq!(paths.len(), 1);
+    assert!(
+        disposable.is_empty(),
+        "Overwrite で再利用した既存パスは中断時に消してはいけない: {disposable:?}"
+    );
 }
 
 #[test]
@@ -873,12 +885,23 @@ fn existing_file_is_not_overwritten_but_renamed() {
     std::fs::write(dst.join("data.txt"), b"existing content").unwrap();
     let events = deliver(&wire, &dst);
     assert_eq!(events.len(), 1, "完了イベントは1つ: {events:?}");
-    let bulk::Event::Files { paths, failed, renamed, .. } = &events[0] else {
+    let bulk::Event::Files {
+        paths,
+        failed,
+        renamed,
+        disposable,
+        ..
+    } = &events[0]
+    else {
         panic!("files event expected");
     };
     assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(*renamed, 1, "既存ファイルとの同名衝突が報告される");
     assert_eq!(paths.len(), 1);
+    assert_eq!(
+        disposable, paths,
+        "既定の Rename は全て新規の実体=中断時に消してよい"
+    );
     // 既存分は保たれ、届いた分は別名で公開される
     assert_eq!(std::fs::read(dst.join("data.txt")).unwrap(), b"existing content");
     assert_eq!(std::fs::read(dst.join("data (1).txt")).unwrap(), b"new content");
@@ -1302,4 +1325,221 @@ fn manifest_carries_names_sizes_and_kinds_without_reading_contents() {
     assert_eq!((m[1].size, m[1].kind), (0, 1), "フォルダは種別 1");
     // 空でも壊れない
     assert!(knit_common::bulk::manifest_of(&[]).is_empty());
+}
+
+// ---------- 中断時の後片付けは「このバッチが作った物」だけ(C2) ----------
+
+/// Overwrite で元からあったフォルダと同じ名前を受けた場合、ドラッグ中断の
+/// 後片付けで既存フォルダを巻き込まない(旧実装は remove_dir_all で中身ごと
+/// 消していた)。disposable に入れないことが要点
+#[test]
+fn cancelled_drag_keeps_a_preexisting_folder_and_its_contents() {
+    let temp = Temp::new("cancel-overwrite-dir");
+    let dst = temp.0.join("received");
+    std::fs::create_dir_all(dst.join("写真")).unwrap();
+    std::fs::write(dst.join("写真/keep.txt"), b"keep").unwrap();
+    let mut wire = Vec::new();
+    bulk::write_frame(&mut wire, bulk::DROP_ID_BEGIN, &99u64.to_le_bytes()).unwrap();
+    // 既存フォルダと同じ名前の空フォルダを受信する(Overwrite で再利用)
+    bulk::write_frame(
+        &mut wire,
+        bulk::FILE_BEGIN,
+        r#"{"name":"写真","size":0,"mtime":0,"dir":1}"#.as_bytes(),
+    )
+    .unwrap();
+    {
+        let mut rx = bulk::Receiver::new(&dst)
+            .with_collision(knit_common::files::Collision::Overwrite);
+        let mut reader = Cursor::new(&wire);
+        let mut frame = Vec::new();
+        while let Ok(kind) = bulk::read_frame(&mut reader, &mut frame) {
+            let _ = rx.feed(kind, &frame);
+        }
+    } // Drop = ドラッグ中断の後片付け
+    assert!(dst.join("写真").is_dir(), "元からあったフォルダを消さない");
+    assert_eq!(
+        std::fs::read(dst.join("写真/keep.txt")).unwrap(),
+        b"keep",
+        "フォルダの中身も残る"
+    );
+}
+
+/// Overwrite で既存ファイルを置き換えた後、BATCH_END を迎えずに中断しても、
+/// 受信した実体(元のパスを再利用している)は残す
+#[test]
+fn interrupted_drag_keeps_an_overwritten_file() {
+    use blake2::{Blake2s256, Digest};
+    let temp = Temp::new("cancel-overwrite-file");
+    let dst = temp.0.join("received");
+    std::fs::write(dst.join("同名.txt"), b"old").unwrap();
+    let body = b"new";
+    let mut wire = Vec::new();
+    bulk::write_frame(&mut wire, bulk::DROP_ID_BEGIN, &55u64.to_le_bytes()).unwrap();
+    bulk::write_frame(
+        &mut wire,
+        bulk::FILE_BEGIN,
+        format!(r#"{{"name":"同名.txt","size":{},"mtime":0}}"#, body.len()).as_bytes(),
+    )
+    .unwrap();
+    bulk::write_frame(&mut wire, bulk::DATA, body).unwrap();
+    let digest = Blake2s256::digest(body);
+    bulk::write_frame(&mut wire, bulk::FILE_END, &digest[..]).unwrap();
+    {
+        let mut rx = bulk::Receiver::new(&dst)
+            .with_collision(knit_common::files::Collision::Overwrite);
+        let mut reader = Cursor::new(&wire);
+        let mut frame = Vec::new();
+        while let Ok(kind) = bulk::read_frame(&mut reader, &mut frame) {
+            let _ = rx.feed(kind, &frame);
+        }
+        // 完了イベントの disposable には入らない(元からあったパスの再利用)
+        // ことを、BATCH_END を挟まないこの経路では実体の残存で確認する
+    } // Drop
+    assert_eq!(
+        std::fs::read(dst.join("同名.txt")).unwrap(),
+        b"new",
+        "置き換えた実体を中断で消さない(disposable に含まれない)"
+    );
+}
+
+/// ドラッグ中断では、公開済みの実体(disposable)を消した後、このバッチが
+/// 作った空ディレクトリも片付ける(旧挙動の維持)。paths に消えた実体を
+/// 残したままだと、cleanup_created_dirs が「公開物の親」と誤認して残す
+#[test]
+fn cancelled_drag_removes_dirs_it_created_after_a_published_file() {
+    let temp = Temp::new("cancel-published");
+    let root = temp.0.join("資料");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/x.txt"), b"x").unwrap();
+    std::fs::write(root.join("sub/y.txt"), b"y").unwrap();
+    let entries = bulk::collect(std::slice::from_ref(&root), true, true, true).unwrap();
+    let mut wire = Vec::new();
+    let mut calls = 0u32;
+    let report = bulk::send_entries(
+        &mut wire,
+        &entries,
+        true,
+        Some(31),
+        &mut || {
+            calls += 1;
+            // 1 件目は完了させ、2 件目の手前で中止する
+            calls > 2
+        },
+        &mut |_, _, _| {},
+    );
+    assert!(report.is_err(), "中止は Err: {report:?}");
+    let dst = temp.0.join("received");
+    {
+        let mut rx = bulk::Receiver::new(&dst);
+        let mut reader = Cursor::new(&wire);
+        let mut frame = Vec::new();
+        while let Ok(kind) = bulk::read_frame(&mut reader, &mut frame) {
+            let _ = rx.feed(kind, &frame);
+        }
+    } // Drop
+    assert!(
+        !dst.join("資料").exists(),
+        "このバッチが作ったディレクトリを残さない"
+    );
+}
+
+// ---------- フレーム上限と中止通知の分割(C3) ----------
+
+/// MAX_FRAME を超えるフレームは長さヘッダを書く前に InvalidInput で断る
+/// (受信側は上限超過を不正として経路を切るため、送れてしまうと噛み合わない)
+#[test]
+fn oversized_frames_are_rejected_before_writing() {
+    let mut wire = Vec::new();
+    let body = vec![0u8; bulk::MAX_FRAME + 1];
+    let err = bulk::write_frame(&mut wire, bulk::DATA, &body).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(wire.is_empty(), "断ったらヘッダも書かない");
+    // 上限ちょうどは通る
+    let mut ok = Vec::new();
+    bulk::write_frame(&mut ok, bulk::DATA, &vec![0u8; bulk::MAX_FRAME]).unwrap();
+    assert_eq!(ok.len(), 5 + bulk::MAX_FRAME, "ヘッダ5バイト+本体");
+}
+
+/// 中止通知(RESUME_DROP)が MAX_FRAME を超える一覧でも、収まる複数フレームへ
+/// 分割して全件を伝える(分割しても受信側は冪等に部分を捨てられる)
+#[test]
+fn resume_drop_is_split_into_frames_within_the_limit() {
+    let long = "a".repeat(4000);
+    let entries: Vec<bulk::OutFile> = (0..300)
+        .map(|i| bulk::OutFile {
+            src: PathBuf::from("/tmp/not-read.bin"),
+            name: format!("{i:04}-{long}.bin"),
+            size: 1,
+            mtime: 0,
+            is_dir: false,
+        })
+        .collect();
+    let offsets = vec![0u64; entries.len()];
+    let mut wire = Vec::new();
+    let _ = bulk::send_entries_from(
+        &mut wire,
+        &entries,
+        &offsets,
+        false,
+        None,
+        &mut || true, // 最初の周回で中止
+        &mut |_, _, _| {},
+    );
+    let mut reader = Cursor::new(&wire);
+    let mut frame = Vec::new();
+    let mut frames = 0usize;
+    let mut seen = 0usize;
+    while let Ok(kind) = bulk::read_frame(&mut reader, &mut frame) {
+        assert!(frame.len() <= bulk::MAX_FRAME, "1 フレームは上限以内");
+        if kind == bulk::RESUME_DROP {
+            frames += 1;
+            let items: Vec<knit_common::proto::ResumeItem> =
+                serde_json::from_slice(&frame).expect("各フレームは完全な JSON 配列");
+            seen += items.len();
+        }
+    }
+    assert!(frames >= 2, "上限を超える一覧は分割する: {frames}");
+    assert_eq!(seen, entries.len(), "全件がどれかのフレームに入る");
+}
+
+// ---------- 再開位置の照合は無害化後の名前で行う(C4) ----------
+
+/// 受信側は ':' を '_' に無害化して部分を保存する。送信側から来る生の rel で
+/// 引くと、そのファイルだけ毎回先頭からやり直しになっていた
+#[test]
+fn resume_positions_look_up_the_partial_by_sanitized_name() {
+    let temp = Temp::new("resume-sanitize");
+    let dir = temp.0.join("received");
+    let tmp = temp.0.join("held.part");
+    std::fs::write(&tmp, b"0123456789").unwrap();
+    // 受信側が保存する無害化後の名前(コロンは全 OS で '_' へ置換される)
+    let stored = "レポート_2026.txt";
+    assert_eq!(
+        knit_common::files::sanitize_rel("レポート:2026.txt").as_deref(),
+        Some(stored)
+    );
+    knit_common::files::retain_partial(&dir, stored, 100, 5, &tmp).unwrap();
+    // 送信側の通知・問い合わせは生の名前のまま
+    let items = vec![knit_common::proto::ResumeItem {
+        rel: "レポート:2026.txt".into(),
+        size: 100,
+        mtime: 5,
+    }];
+    let positions = bulk::resume_positions(&dir, &items);
+    assert_eq!(positions.len(), 1, "無害化後の名前でも部分を見つける");
+    assert_eq!(
+        positions[0].rel, "レポート:2026.txt",
+        "応答の rel は送信側の照合キーなので生のまま"
+    );
+    assert_eq!(positions[0].offset, 10);
+    // 無害化で名前が変わる別の文字でも同じ
+    let tmp2 = temp.0.join("held2.part");
+    std::fs::write(&tmp2, b"abcd").unwrap();
+    knit_common::files::retain_partial(&dir, "a_b.txt", 100, 0, &tmp2).unwrap();
+    let q = vec![knit_common::proto::ResumeItem {
+        rel: "a?b.txt".into(),
+        size: 100,
+        mtime: 0,
+    }];
+    assert_eq!(bulk::resume_positions(&dir, &q)[0].offset, 4);
 }

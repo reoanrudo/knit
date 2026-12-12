@@ -21,6 +21,9 @@ LOADER=$(find target/x86_64-pc-windows-gnu/release/build -path '*webview2-com-sy
 cp "$LOADER" "$OUT/WebView2Loader.dll"
 cp win-dist/install.bat win-dist/uninstall.bat win-dist/run_knit.bat win-dist/run_knit.vbs win-dist/README-win.txt win-dist/app.ico "$OUT/"
 cp LICENSE "$OUT/LICENSE.txt"
+# 第三者ライセンスの表示は配布物に同梱して満たす(LICENSE と同じやり方)。
+# 本文は THIRD_PARTY_NOTICES.md を唯一の出所にして .txt として複製する(二重管理しない)
+cp THIRD_PARTY_NOTICES.md "$OUT/THIRD_PARTY_NOTICES.txt"
 python3 - "$OUT" "$VER" <<'PY'
 import datetime, hashlib, json, pathlib, subprocess, sys
 out=pathlib.Path(sys.argv[1]); binary=out/'knit-win.exe'

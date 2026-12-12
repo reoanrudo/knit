@@ -283,7 +283,13 @@ pub extern "C" fn knit_webui_on_message(json: *const c_char) {
     }
     let text = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
     let Ok(msg) = serde_json::from_str::<Value>(&text) else {
-        eprintln!("[webui] unreadable message: {text}");
+        // 本文はそのまま出さない(設定値・名前・パスが混じり得る)。調査に要る
+        // バイト数と先頭 32 バイトだけで止める
+        let head = String::from_utf8_lossy(&text.as_bytes()[..text.len().min(32)]);
+        eprintln!(
+            "[webui] unreadable message: {} bytes, head={head:?}",
+            text.len()
+        );
         return;
     };
     let id = msg["id"].as_u64().unwrap_or(0);

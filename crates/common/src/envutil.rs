@@ -24,9 +24,13 @@
     /// 旧名称の設定フォルダを、新しいフォルダへ丸ごと複製する。
     /// 旧版へ戻しても設定が残るよう、移動ではなく複製にする。
     /// 「最後まで通った」証として new 内へ完了マーカー(migrated-from-旧名)を
-    /// 置き、マーカーが無ければ(初回またはコピー途中のプロセス死亡)最初から
-    /// やり直す。コピーは上書きのため冪数で、部分コピーが中途半端に残った
-    /// 状態からでも再試行で完全な状態に収束する
+    /// 置き、マーカーが無ければ(初回またはコピー途中のプロセス死亡)走査を
+    /// やり直す。ただし**宛先に既にある実体はコピーしない**: 上書きすると、
+    /// 1 ファイルでもコピーに失敗し続ける間、毎起動で新しい設定が古い値へ
+    /// 戻ってしまう。途中で死んで残った半端な実体も、消さずにそのまま使う
+    /// (設定はアプリ側が次の保存で作り直す)。ファイルのコピーは一時ファイル+
+    /// リネーム(persist::write_atomic)で行い、途中で死んでも半端な実体を
+    /// 残さない
     pub fn migrate_dir(old: &Path, new: &Path) {
         fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
             std::fs::create_dir_all(to)?;
@@ -36,8 +40,9 @@
                 let target = to.join(entry.file_name());
                 if kind.is_dir() {
                     copy(&entry.path(), &target)?;
-                } else if kind.is_file() {
-                    std::fs::copy(entry.path(), target)?;
+                } else if kind.is_file() && !target.exists() {
+                    let bytes = std::fs::read(entry.path())?;
+                    crate::persist::write_atomic(&target, &bytes)?;
                 }
             }
             Ok(())
@@ -51,9 +56,9 @@
             return;
         }
         if let Err(e) = copy(old, new) {
-            // 失敗しても部分コピーは消さない: 失敗の原因がディスク容量等なら
-            // 削除も失敗しやすく、またマーカーが無いため次回は最初から上書きで
-            // やり直される(途中のファイルも完全なコピーで置き換わる)
+            // 失敗しても写した分は消さない: 失敗の原因がディスク容量等なら
+            // 削除も失敗しやすく、またマーカーが無いため次回は残りのファイルの
+            // コピーから再開する(写し済みの実体は宛先にあるので触らない)
             eprintln!("[config] 旧設定 {} の移行に失敗: {e}(次回の起動でやり直します)", old.display());
             return;
         }
@@ -141,7 +146,9 @@
     /// もので、同じキーと旧名称のキー(TSUNAGU_*・SEAMLESS_*)の行は新しい 1 行に
     /// まとめる(get の解決順序に古い指定が残らないようにする)。
     /// value が空のときは行を書かない=未指定の既定へ戻す。
-    /// 書き込みは一時ファイル+リネームのため、失敗しても元の内容が残る
+    /// 書き込みは persist::write_atomic(pid+連番の一時ファイル・0600・fsync・
+    /// リネーム)のため、失敗しても元の内容が残り、トークンを含む env が
+    /// 既定 umask の 644 で作られることもない
     pub fn set_env_value(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
         let mut removes = vec![format!("{key}=")];
         removes.extend(legacy_keys(key).iter().map(|k| format!("{k}=")));
@@ -157,21 +164,16 @@
         if !value.is_empty() {
             lines.push(format!("{key}={value}"));
         }
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| std::io::Error::other("保存先のフォルダがありません"))?;
-        std::fs::create_dir_all(parent)?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, lines.join("\n") + "\n")?;
-        std::fs::rename(&tmp, path)
+        // 一時ファイル名(pid 固定)と既定 umask(644)を自前で作らず、
+        // 共通のアトミック保存へ寄せる(persist::write_atomic が親も作る)
+        crate::persist::write_atomic(path, (lines.join("\n") + "\n").as_bytes())
     }
 
     /// env ファイルから Knit の設定行(KNIT_* と旧名称の TSUNAGU_*・SEAMLESS_*)を
     /// すべて取り除く(設定の初期化用)。コメント行など Knit 以外の行が混ざって
     /// いても保持する。ファイルが無ければ何もしない(=既に指定が無い状態のため
-    /// 素通り)。書き込みは set_env_value と同じ一時ファイル+リネームのため、
-    /// 失敗しても元の内容が残る
+    /// 素通り)。書き込みは set_env_value と同じ persist::write_atomic のため、
+    /// 失敗しても元の内容が残り、権限も 0600 に揃う
     pub fn clear_knit_lines(path: &Path) -> std::io::Result<()> {
         if !path.exists() {
             return Ok(());
@@ -187,14 +189,8 @@
             .filter(|l| !is_knit_line(l))
             .map(|l| l.to_string())
             .collect();
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| std::io::Error::other("保存先のフォルダがありません"))?;
-        std::fs::create_dir_all(parent)?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, lines.join("\n") + "\n")?;
-        std::fs::rename(&tmp, path)
+        // set_env_value と同じ理由で共通のアトミック保存(0600・pid+連番)を使う
+        crate::persist::write_atomic(path, (lines.join("\n") + "\n").as_bytes())
     }
 
     /// 環境変数を第一優先とし、未設定なら設定ファイル群から検索する。
@@ -343,10 +339,57 @@
             std::fs::remove_dir_all(base).unwrap();
         }
 
-        /// コピー途中でプロセスが死んだ状態(一部ファイルだけ転写済み・マーカー無し)
-        /// から再試行すると、全ファイルが完全なコピーで揃う
+        /// 移行は「宛先が新しければ触らない」: マーカーが無くても、宛先に
+        /// 新しい内容があれば古い値で上書きせず、走査後にマーカーを置く
         #[test]
-        fn partial_migration_is_retried_until_complete() {
+        fn migration_keeps_newer_values_when_the_marker_is_missing() {
+            let base = std::env::temp_dir()
+                .join(format!("knit-migrate-keep-{}", std::process::id()));
+            let (old, new) = (base.join("tsunagu"), base.join("knit"));
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::create_dir_all(&new).unwrap();
+            std::fs::write(old.join("env"), "TSUNAGU_HOST=10.0.0.1\n").unwrap();
+            std::fs::write(new.join("env"), "KNIT_HOST=192.168.1.50\n").unwrap();
+            migrate_dir(&old, &new);
+            assert_eq!(
+                std::fs::read_to_string(new.join("env")).unwrap(),
+                "KNIT_HOST=192.168.1.50\n",
+                "宛先の新しい設定を古い値へ戻さない"
+            );
+            assert!(
+                new.join("migrated-from-tsunagu").exists(),
+                "走査の完了マーカーは置かれる"
+            );
+            std::fs::remove_dir_all(base).unwrap();
+        }
+
+        /// env の書き換えでも 0600(所有者のみ)が保たれる。旧実装は pid 固定の
+        /// 一時ファイルを既定 umask で作り、rename 後は 644 になっていた
+        #[cfg(unix)]
+        #[test]
+        fn set_env_value_keeps_owner_only_permissions() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir()
+                .join(format!("knit-envmode-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("env");
+            std::fs::write(&path, "KNIT_TOKEN=abc\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            set_env_value(&path, "KNIT_HOST", "192.168.1.23").unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "書き換え後も 0600 を保つ");
+            // 初期化(clear_knit_lines)でも同じ
+            clear_knit_lines(&path).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "初期化後も 0600 を保つ");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        /// コピー途中でプロセスが死んだ状態(一部ファイルだけ転写済み・マーカー無し)
+        /// から再試行しても、宛先にある実体は上書きしない。欠けているファイル
+        /// だけを写し、走査が通ればマーカーを置いて次回以降は何もしない
+        #[test]
+        fn retry_copies_only_missing_files_and_keeps_existing_ones() {
             let base =
                 std::env::temp_dir().join(format!("knit-migrate-partial-{}", std::process::id()));
             let (old, new) = (base.join("tsunagu"), base.join("knit"));
@@ -358,12 +401,12 @@
             std::fs::create_dir_all(&new).unwrap();
             std::fs::write(new.join("env"), "TSUNAGU_TOKEN=x\nTRUNCAT").unwrap();
             migrate_dir(&old, &new);
-            // 再試行で全ファイルが揃い、部分コピーは完全なコピーへ置き換わる
             assert_eq!(
                 std::fs::read_to_string(new.join("env")).unwrap(),
-                "TSUNAGU_TOKEN=x\n",
-                "部分コピーは本の内容で上書きされる"
+                "TSUNAGU_TOKEN=x\nTRUNCAT",
+                "宛先にある実体は上書きしない(古い値へ戻さないことを優先する)"
             );
+            // 欠けていたファイルは写って、走査は完了する
             assert_eq!(std::fs::read(new.join("images/a.png")).unwrap(), b"png");
             assert_eq!(std::fs::read(new.join("images/b.png")).unwrap(), b"png2");
             assert!(new.join("migrated-from-tsunagu").exists());

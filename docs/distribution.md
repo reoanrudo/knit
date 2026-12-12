@@ -14,6 +14,9 @@
 パッケージ内の `release-manifest.json` にバージョン、コミット、未コミット変更の有無、ビルド時刻、実行ファイルのSHA-256を記録します。
 `python3 scripts/check-release.py <zip>` で構成、設定・鍵・ログのファイル名、実行ファイルのハッシュを検査できます。
 この検査は暗号実装の監査や、あらゆる秘密情報を検出する検査の代替ではありません。
+配布物には `LICENSE.txt` と `THIRD_PARTY_NOTICES.txt`(第三者ライセンスの表示)を同梱します。
+`THIRD_PARTY_NOTICES.txt` はリポジトリ直下の `THIRD_PARTY_NOTICES.md` をそのまま複製したもので、
+Mac 版は `.app/Contents/Resources/` と配布物直下の両方に置きます(`check-release.py` が存在を検査します)。
 
 **現状は開発候補版です。** 初回は自動検出したMacを選び、Macの画面の4桁の確認番号を選んで許可します(自動で見つからないときは6桁コード)。Macはアドホック署名、Windowsは未署名で、一般販売向けの初回導入と署名・更新経路は未完成です。
 Mac zip には README-Mac.txt(初回の開き方・権限・登録手順)が同梱されます。

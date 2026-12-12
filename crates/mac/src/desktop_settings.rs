@@ -93,19 +93,115 @@ fn decode_settings(bytes: &[u8]) -> Result<Settings, String> {
     Ok(settings)
 }
 
-fn load_settings() -> Settings {
-    let result = (|| {
-        let path = settings_path()?;
-        match std::fs::read(path) {
-            Ok(bytes) => decode_settings(&bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
-            Err(e) => Err(e.to_string()),
+/// 設定ファイルを読めなかった記録。既定値での起動は続けるが、この記録がある間は
+/// `apply` が保存を拒む。放置すると次に設定画面で何かを変えたときに既定値が丸ごと
+/// 書き戻され、受信フォルダ・履歴件数・衝突の設定が消えるため
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoadError {
+    /// 読めなかった理由(権限・破損など)。利用者向けの本文にそのまま入れる
+    reason: String,
+    /// .corrupt へ退避できた先。None は退避できなかった
+    saved_to: Option<PathBuf>,
+}
+
+impl LoadError {
+    /// 利用者に見せる本文(保存できない理由と、元ファイルの在り処)
+    fn note(&self) -> String {
+        match &self.saved_to {
+            Some(path) => format!(
+                "設定ファイルを読み込めなかったため保存できません(退避: {}。内容を確認してから Knit を再起動してください): {}",
+                path.display(),
+                self.reason
+            ),
+            None => format!(
+                "設定ファイルを読み込めなかったため保存できません(退避できませんでした。設定フォルダの権限を確認してください): {}",
+                self.reason
+            ),
         }
-    })();
-    result.unwrap_or_else(|e| {
-        eprintln!("[desktop-settings] 読み込めません。既定値で続けます: {e}");
-        Settings::default()
-    })
+    }
+}
+
+/// `std::fs::read` の結果の分類。NotFound だけを「初回起動」として扱い、
+/// 権限・破損などは失敗として退避の対象にする
+enum ReadOutcome {
+    /// ファイルが無い(初回起動)。既定値で続け、保存も許す
+    Absent,
+    Bytes(Vec<u8>),
+    Failed(std::io::Error),
+}
+
+fn classify_read(result: std::io::Result<Vec<u8>>) -> ReadOutcome {
+    match result {
+        Ok(bytes) => ReadOutcome::Bytes(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ReadOutcome::Absent,
+        Err(e) => ReadOutcome::Failed(e),
+    }
+}
+
+/// 読み込み結果から (設定, 失敗記録) を決める(純関数)。NotFound 以外は必ず退避を
+/// 試し、退避の成否にかかわらず失敗記録を立てる(保存を止める側で退避の有無を
+/// 出し分ける)。退避は注入し、単体テストで実ファイルを触らずに確かめられる
+fn resolve_read(
+    outcome: ReadOutcome,
+    quarantine: impl FnOnce() -> Option<PathBuf>,
+) -> (Settings, Option<LoadError>) {
+    let error = |reason: String| LoadError {
+        reason,
+        saved_to: quarantine(),
+    };
+    match outcome {
+        ReadOutcome::Absent => (Settings::default(), None),
+        ReadOutcome::Bytes(bytes) => match decode_settings(&bytes) {
+            Ok(settings) => (settings, None),
+            Err(e) => (Settings::default(), Some(error(e))),
+        },
+        ReadOutcome::Failed(e) => (Settings::default(), Some(error(e.to_string()))),
+    }
+}
+
+/// 読み込みに失敗した設定ファイル(この間は保存を拒む)。Test/Preview は
+/// `load_settings` を呼ばないため、ここが立つのは実機の起動経路だけ
+static LOAD_ERROR: Mutex<Option<LoadError>> = Mutex::new(None);
+
+fn record_load_error(error: LoadError) {
+    eprintln!("[desktop-settings] {}", error.note());
+    *LOAD_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+}
+
+fn load_error() -> Option<LoadError> {
+    LOAD_ERROR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// 保存してよいか(純関数)。読み込めなかったファイルを既定値で上書きしない
+fn save_blocked(load_error: Option<&LoadError>) -> Result<(), String> {
+    match load_error {
+        Some(error) => Err(error.note()),
+        None => Ok(()),
+    }
+}
+
+fn load_settings() -> Settings {
+    let path = match settings_path() {
+        Ok(path) => path,
+        Err(e) => {
+            // 設定フォルダが取れない=保存もできない。既定値で起動しつつ保存は止める
+            record_load_error(LoadError {
+                reason: e,
+                saved_to: None,
+            });
+            return Settings::default();
+        }
+    };
+    let (settings, error) = resolve_read(classify_read(std::fs::read(&path)), || {
+        knit_common::persist::quarantine(&path)
+    });
+    if let Some(error) = error {
+        record_load_error(error);
+    }
+    settings
 }
 
 fn state() -> &'static Mutex<Settings> {
@@ -216,6 +312,9 @@ pub fn apply(next: Settings) -> Result<(), String> {
         ));
         return Ok(());
     }
+    // 読み込めなかったファイルを既定値で上書きしない。退避できていた場合も、
+    // 利用者が内容を確認して再起動するまでは保存しない(黙って設定が消えない)
+    save_blocked(load_error().as_ref())?;
     if transfer_active() {
         return Err(
             "ファイル転送中は設定を保存できません。転送の完了後にもう一度適用してください".into(),
@@ -610,6 +709,73 @@ mod tests {
         assert_eq!(startup_enabled(), !startup);
         set_startup_enabled(startup).unwrap();
         apply(old).unwrap();
+    }
+
+    /// 読み込み失敗の分類と保存の門: NotFound だけが「初回起動」で、権限・破損は
+    /// 退避してから保存を拒む。退避できなくても同じく保存しない(既定値での
+    /// 上書きで受信フォルダ・履歴件数・衝突の設定が消えるのを防ぐ)
+    #[test]
+    fn unreadable_settings_are_quarantined_and_block_saving() {
+        assert!(matches!(
+            classify_read(Err(std::io::Error::from(std::io::ErrorKind::NotFound))),
+            ReadOutcome::Absent
+        ));
+        assert!(matches!(
+            classify_read(Err(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            ))),
+            ReadOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            classify_read(Ok(b"{}".to_vec())),
+            ReadOutcome::Bytes(_)
+        ));
+
+        // 破損(JSON として読めない)。退避先が分かれば本文にも出す
+        let quarantined = PathBuf::from("/tmp/desktop-settings.json.corrupt");
+        let (settings, error) = resolve_read(ReadOutcome::Bytes(b"{ broken".to_vec()), || {
+            Some(quarantined.clone())
+        });
+        assert_eq!(settings, Settings::default(), "既定値での起動は続ける");
+        let error = error.expect("失敗を記録する");
+        assert_eq!(error.saved_to, Some(quarantined.clone()));
+        let note = error.note();
+        assert!(note.contains("保存できません"), "{note}");
+        assert!(note.contains("退避: "), "退避先を伝える: {note}");
+        assert!(
+            note.contains(&quarantined.display().to_string()),
+            "どこへ退避したかを出す: {note}"
+        );
+        assert!(save_blocked(Some(&error)).is_err(), "立っている間は保存しない");
+
+        // 退避できなかった場合も保存させない
+        let (_, error) = resolve_read(
+            ReadOutcome::Failed(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )),
+            || None,
+        );
+        let error = error.expect("失敗を記録する");
+        assert_eq!(error.saved_to, None);
+        assert!(
+            error.note().contains("退避できませんでした"),
+            "{}",
+            error.note()
+        );
+        assert!(save_blocked(Some(&error)).is_err());
+
+        // 初回起動と正常な読み込みは保存を止めない(退避もしない)
+        let (fresh, error) = resolve_read(ReadOutcome::Absent, || panic!("退避しない"));
+        assert_eq!(fresh, Settings::default());
+        assert!(error.is_none());
+        assert!(save_blocked(error.as_ref()).is_ok());
+        let (loaded, error) = resolve_read(
+            ReadOutcome::Bytes(br#"{"history_limit":100}"#.to_vec()),
+            || panic!("正常なら退避しない"),
+        );
+        assert_eq!(loaded.history_limit, 100);
+        assert!(error.is_none());
+        assert!(save_blocked(None).is_ok());
     }
 
     /// 同名衝突の設定は検証つきで読み書きでき、適用で受信側のポリシーへ反映される

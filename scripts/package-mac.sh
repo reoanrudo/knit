@@ -18,6 +18,10 @@ cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
 cp mac-dist/README-Mac.txt "$PACKAGE/README-Mac.txt"
 cp LICENSE "$PACKAGE/LICENSE.txt"
+# 第三者ライセンスの表示は配布物に同梱して満たす(LICENSE と同じ場所・同じやり方)。
+# 本文は THIRD_PARTY_NOTICES.md を唯一の出所にして .txt として複製する(二重管理しない)
+cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/THIRD_PARTY_NOTICES.txt"
+cp THIRD_PARTY_NOTICES.md "$PACKAGE/THIRD_PARTY_NOTICES.txt"
 lipo "$APP/Contents/MacOS/Knit" -verify_arch arm64
 python3 - "$APP" "$VER" <<'PY'
 import pathlib, plistlib, sys

@@ -1456,6 +1456,9 @@ fn leave_win_mode_cursor_unlock_source(ny: Option<f64>, carry: f64) {
     // 置くことで、復帰処理の途中で再切替が割り込む競合も塞ぐ。既に解除済みの
     // 呼び出し元からの呼び出しでも冪等)
     WIN_MODE.store(false, Ordering::Relaxed);
+    // Mac へ戻る=相手は Msg::Leave で全キーを解放する。押しっぱなしの追跡も
+    // ここで捨てる(戻った後に古い up を送り直さない)
+    DOWN_KEYS.clear();
     EDGE_GUARD_UNTIL_MS.store(
         now_ms() + MAC_GUARD_MS.load(Ordering::Relaxed),
         Ordering::Relaxed,
@@ -1797,6 +1800,125 @@ pub(crate) fn edge_button_carry(
     Some(drag_ok || handoff)
 }
 
+/// Windows モード中に「down を送ったが up をまだ送っていない」キーの集合。
+/// CGEventTap のコールバックは全入力のホットパスなのでロックは取らず、
+/// キーコードのビットを立てる/下ろすだけにする。macOS の仮想キーコードは
+/// 0x7F 以下(メディアキーは F キーへ翻訳してから送る)なので 1024 bit で足りる
+const DOWN_KEY_BITS: usize = 1024;
+struct DownKeySet {
+    words: [AtomicU64; DOWN_KEY_BITS / 64],
+}
+
+impl DownKeySet {
+    const fn new() -> Self {
+        Self {
+            words: [const { AtomicU64::new(0) }; DOWN_KEY_BITS / 64],
+        }
+    }
+    /// 送った down/up をそのまま反映する(範囲外のキーコードは追跡しない)
+    fn set(&self, kc: u16, down: bool) {
+        let index = kc as usize;
+        if index >= DOWN_KEY_BITS {
+            return;
+        }
+        let mask = 1u64 << (index % 64);
+        let word = &self.words[index / 64];
+        if down {
+            word.fetch_or(mask, Ordering::Relaxed);
+        } else {
+            word.fetch_and(!mask, Ordering::Relaxed);
+        }
+    }
+    /// 追跡中のキーを全て取り出して空にする。語ごとの swap で消すため、
+    /// 取り出したキーを二重に up することはない(呼ぶのはタップ再開時だけ)
+    fn drain(&self) -> Vec<u16> {
+        let mut keys = Vec::new();
+        for (i, word) in self.words.iter().enumerate() {
+            let mut bits = word.swap(0, Ordering::Relaxed);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                keys.push((i * 64 + bit) as u16);
+            }
+        }
+        keys
+    }
+    /// 追跡を捨てる(何も送らない。Mac へ戻る・切断の経路で使う)
+    fn clear(&self) {
+        for word in &self.words {
+            word.store(0, Ordering::Relaxed);
+        }
+    }
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.words.iter().all(|w| w.load(Ordering::Relaxed) == 0)
+    }
+}
+
+static DOWN_KEYS: DownKeySet = DownKeySet::new();
+
+/// `Msg::Key` を送り、押しっぱなしの追跡も同時に更新する。追跡を送信と別の場所で
+/// 更新すると、送っていない down を up したり実際の押下を取りこぼしたりするため、
+/// Windows モードで相手へ送るキーは必ずこの関数を通す
+fn send_key(
+    kc: u16,
+    down: bool,
+    ctrl: bool,
+    opt: bool,
+    cmd: bool,
+    shift: bool,
+    tr: bool,
+    rcmd: bool,
+) {
+    DOWN_KEYS.set(kc, down);
+    send_msg(&Msg::Key {
+        kc,
+        down,
+        ctrl,
+        opt,
+        cmd,
+        shift,
+        tr,
+        rcmd,
+    });
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    /// 監視スレッドの再 enable で「実際に止まっていたか」を判定するだけに使う
+    /// (正常時に毎秒 up を送ると、押しているキーが外れてしまう)
+    fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
+}
+
+/// タップを冪等に再 enable する(監視スレッドから約 1 秒毎に呼ばれる)。実際に
+/// 止まっていたときだけ、押しっぱなしの追跡を up で解消してから戻す
+pub(crate) fn reenable_tap(tap: CFMachPortRef) {
+    if !unsafe { CGEventTapIsEnabled(tap) }
+        && WIN_MODE.load(Ordering::Relaxed)
+        && CONNECTED.load(Ordering::Relaxed)
+    {
+        release_tracked_keys();
+    }
+    unsafe { CGEventTapEnable(tap, true) };
+}
+
+/// タップが止まっている間に離されたキーの up は相手へ届かない。再開する前に
+/// 追跡しているキーの up を送り、押しっぱなし(自動連打)を解消する
+fn release_tracked_keys() {
+    for kc in DOWN_KEYS.drain() {
+        send_msg(&Msg::Key {
+            kc,
+            down: false,
+            ctrl: false,
+            opt: false,
+            cmd: false,
+            shift: false,
+            tr: false,
+            rcmd: false,
+        });
+    }
+}
+
 pub(crate) unsafe extern "C" fn tap_callback(
     _proxy: *mut core::ffi::c_void,
     event_type: u32,
@@ -1809,6 +1931,13 @@ pub(crate) unsafe extern "C" fn tap_callback(
     if event_type == 0xFFFFFFFE || event_type == 0xFFFFFFFD {
         if !ax_trusted() {
             surrender_on_permission_loss();
+        }
+        // タップが止まっている間のキー操作は観測できず、離した up も相手へ
+        // 届かない。再開する前に押しっぱなしを解消する(でないと離したキーが
+        // Windows 側で押されたままになり自動連打になる)。Mac へ戻っている間・
+        // 未接続の間は送らない
+        if WIN_MODE.load(Ordering::Relaxed) && CONNECTED.load(Ordering::Relaxed) {
+            release_tracked_keys();
         }
         if let Some(&tap) = TAP_PORT.get() {
             CGEventTapEnable(tap as CFMachPortRef, true);
@@ -2373,16 +2502,7 @@ pub(crate) unsafe extern "C" fn tap_callback(
                 }
             };
             if kc != 0 {
-                send_msg(&Msg::Key {
-                    kc,
-                    down,
-                    ctrl: false,
-                    opt: false,
-                    cmd: false,
-                    shift: false,
-                    tr: false,
-                    rcmd: false,
-                });
+                send_key(kc, down, false, false, false, false, false, false);
                 eprintln!(
                     "[media] nx={nx} -> kc={kc}({})",
                     if down { "down" } else { "up" }
@@ -2453,16 +2573,7 @@ pub(crate) unsafe extern "C" fn tap_callback(
             // 区別がない)。Windows はキーの押し離しでトグルするため 1 回を down+up に展開する
             if event_type == EVT_FLAGS_CHANGED && kc == 57 {
                 for d in [true, false] {
-                    send_msg(&Msg::Key {
-                        kc,
-                        down: d,
-                        ctrl,
-                        opt,
-                        cmd,
-                        shift,
-                        tr: false,
-                        rcmd,
-                    });
+                    send_key(kc, d, ctrl, opt, cmd, shift, false, rcmd);
                 }
                 return std::ptr::null_mut();
             }
@@ -2512,16 +2623,7 @@ pub(crate) unsafe extern "C" fn tap_callback(
                 let swap = crate::CMD_ALT.load(Ordering::Relaxed);
                 let send = |kc2: u16, d: bool, c: bool, o: bool, m: bool, sh: bool, r: bool| {
                     let (c2, o2, m2) = if swap { (c, m, o) } else { (c, o, m) };
-                    send_msg(&Msg::Key {
-                        kc: kc2,
-                        down: d,
-                        ctrl: c2,
-                        opt: o2,
-                        cmd: m2,
-                        shift: sh,
-                        tr: true,
-                        rcmd: r,
-                    });
+                    send_key(kc2, d, c2, o2, m2, sh, true, r);
                 };
                 // fn+F11(Mac のデスクトップ表示)= Win+D(FN フラグは表の外)
                 if kc == 103 && flags & FLAG_FN != 0 {
@@ -2534,16 +2636,7 @@ pub(crate) unsafe extern "C" fn tap_callback(
                     return std::ptr::null_mut(); // 元キーは送らない
                 }
             }
-            send_msg(&Msg::Key {
-                kc,
-                down,
-                ctrl,
-                opt,
-                cmd,
-                shift,
-                tr: false,
-                rcmd,
-            });
+            send_key(kc, down, ctrl, opt, cmd, shift, false, rcmd);
         }
         EVT_MOUSE_MOVED | EVT_LEFT_DRAGGED | EVT_RIGHT_DRAGGED | EVT_OTHER_DRAGGED => {
             let dx = CGEventGetIntegerValueField(event, FIELD_DELTA_X) as f64;
@@ -3508,5 +3601,53 @@ mod quarantine_note_tests {
             note.contains("端末の配置ファイル"),
             "どのファイルが壊れていたかを言う: {note}"
         );
+    }
+}
+
+#[cfg(test)]
+mod down_keys_tests {
+    use super::{DownKeySet, DOWN_KEY_BITS};
+
+    /// down/up の反映と全列挙: 語をまたぐキーコードも扱え、離したキーは残らない。
+    /// 取り出した後に空になる(同じキーの up を二重に送らない)
+    #[test]
+    fn down_up_and_drain_enumerate_every_tracked_key() {
+        let set = DownKeySet::new();
+        set.set(0, true);
+        set.set(63, true);
+        set.set(64, true);
+        set.set(DOWN_KEY_BITS as u16 - 1, true);
+        set.set(10, true);
+        set.set(10, false); // 離したキーは追跡しない
+        let mut keys = set.drain();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![0, 63, 64, DOWN_KEY_BITS as u16 - 1]);
+        assert!(set.is_empty(), "取り出した後は空になる");
+        assert!(set.drain().is_empty(), "同じキーを二重に up しない");
+    }
+
+    /// 範囲外のキーコードは追跡しない(キーコードの加減算で別のビットを立てない)
+    #[test]
+    fn out_of_range_keycodes_are_not_tracked() {
+        let set = DownKeySet::new();
+        set.set(DOWN_KEY_BITS as u16, true);
+        set.set(u16::MAX, true);
+        assert!(set.is_empty(), "範囲外は捨てる");
+        assert!(set.drain().is_empty());
+    }
+
+    /// clear は何も送らずに追跡だけ捨てる(Mac へ戻る・切断の経路)。
+    /// ここで drain してしまうと、戻った後に古い up を送り直すことになる
+    #[test]
+    fn clear_drops_tracking_without_leaving_keys_behind() {
+        let set = DownKeySet::new();
+        set.set(4, true);
+        set.set(65, true);
+        set.clear();
+        assert!(set.is_empty());
+        assert!(set.drain().is_empty());
+        // clear の後に押し直したキーは改めて追跡できる
+        set.set(7, true);
+        assert_eq!(set.drain(), vec![7]);
     }
 }

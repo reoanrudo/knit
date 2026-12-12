@@ -622,8 +622,33 @@
         let _ = std::fs::remove_file(resume_path(base, rel, size, mtime));
     }
 
-    /// 期限切れ(更新から ttl 秒以上)の部分を掃除する。起動時に呼ぶ。
-    /// 戻り値は消した件数
+    /// 常駐中に掃除を空ける最短間隔。起動時の 1 回では、24 時間動き続ける
+    /// 運用で部分ファイルが溜まり続けるため、受信経路が張られるたびに呼び、
+    /// この間隔だけ空けて実行する
+    pub const PURGE_INTERVAL_SECS: u64 = 3600;
+
+    /// 掃除を実行する時期か(純関数)。last=0 は未実行=初回なので必ず実行する
+    fn purge_due(now_ms: u64, last_ms: u64) -> bool {
+        last_ms == 0 || now_ms.saturating_sub(last_ms) >= PURGE_INTERVAL_SECS * 1000
+    }
+
+    /// 前回の掃除から PURGE_INTERVAL_SECS 以上経ったときだけ期限切れの部分を
+    /// 掃除する(プロセス全体で 1 つの間隔。受信リンクが張られた時に呼ぶ)。
+    /// 戻り値は消した件数(間隔内は 0)
+    pub fn purge_expired_partials_periodically(base: &Path, ttl_secs: u64) -> usize {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_PURGE_MS: AtomicU64 = AtomicU64::new(0);
+        let now = crate::clipclock::wall_ms();
+        let last = LAST_PURGE_MS.load(Ordering::Relaxed);
+        if !purge_due(now, last) {
+            return 0;
+        }
+        LAST_PURGE_MS.store(now, Ordering::Relaxed);
+        purge_expired_partials(base, ttl_secs)
+    }
+
+    /// 期限切れ(更新から ttl 秒以上)の部分を掃除する。起動時と常駐中
+    /// (purge_expired_partials_periodically)に呼ぶ。戻り値は消した件数
     pub fn purge_expired_partials(base: &Path, ttl_secs: u64) -> usize {
         let dir = base.join(RESUME_DIR);
         let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -816,6 +841,21 @@ mod resume_store_tests {
         std::fs::write(dir.join(super::RESUME_DIR).join("x.part"), b"x").unwrap();
         assert_eq!(purge_expired_partials(&dir, 0), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 常駐中の掃除の間隔判定: 初回は実行・1 時間以内はしない・過ぎたら実行。
+    /// 判定を純関数にしているのは、プロセス共通の static を触らずに試験するため
+    #[test]
+    fn periodic_purge_runs_first_then_waits_for_the_interval() {
+        use super::{purge_due, PURGE_INTERVAL_SECS};
+        let hour_ms = PURGE_INTERVAL_SECS * 1000;
+        assert!(purge_due(1_000, 0), "初回(last=0)は必ず実行する");
+        assert!(purge_due(hour_ms, 0));
+        assert!(!purge_due(hour_ms - 1, 1), "間隔内は実行しない");
+        assert!(purge_due(1 + hour_ms, 1), "ちょうど間隔で実行する");
+        assert!(purge_due(10 * hour_ms, 1));
+        // 時計が巻き戻った(now < last)ときも、掃除だらけにしない
+        assert!(!purge_due(500, 100_000), "巻き戻りでは実行しない");
     }
 }
 

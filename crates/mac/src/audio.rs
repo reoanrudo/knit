@@ -1000,6 +1000,46 @@ fn phase_store(v: f64) {
     PHASE_FRAMES.store(v.to_bits(), Ordering::Relaxed);
 }
 
+/// 第2レーン(Android タブレット)の 1 コールバック分を第1レーンの出力へ加算する
+/// 純関数。リングからは「1 回分だけ」取り出し、消費したバイト数を返す。
+///
+/// かつて同じ範囲を 2 回 drain していたため、在庫が 2×cap に満たない通常の
+/// コールバックで 2 回目が範囲外 panic となり、`extern "C"` のコールバックの
+/// 中だったのでプロセスごと abort していた。取り出しを 1 回に閉じ込め、
+/// 残りを次回へ繰り越すことを単体テストで固定する。
+///
+/// `dst` は出力サンプル列(f32×2ch のインターリーブ)、`cap` は今回埋めてよい
+/// バイト数。取り出し量は従来どおり 4 バイト(1 サンプル)境界へ丸める。
+fn mix_lane_b(dst: &mut [f32], ring: &mut std::collections::VecDeque<u8>, cap: usize) -> usize {
+    let limit = cap.min(dst.len() * 4);
+    let take = ring.len().min(limit) & !3usize;
+    if take == 0 {
+        return 0;
+    }
+    // コールバック内でヒープを確保しないため、リングを連続領域にしてから読む
+    // (旧実装は毎回 Vec::with_capacity で取り出し用の Vec を確保していた)
+    let contiguous = ring.make_contiguous();
+    for (i, chunk) in contiguous[..take].chunks_exact(4).enumerate() {
+        let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let cur = dst[i];
+        dst[i] = soft_saturate(cur + s);
+    }
+    ring.drain(..take);
+    take
+}
+
+/// ソフト飽和: 0.7 までは素通し、超えた分は滑らかに抑える。
+/// 単純な clamp は波形を平らに切って強い歪み(音割れ)になる
+fn soft_saturate(sum: f32) -> f32 {
+    if sum > 0.7 {
+        0.7 + (sum - 0.7) / (1.0 + (sum - 0.7) * 4.0) * 0.3
+    } else if sum < -0.7 {
+        -0.7 - (-sum - 0.7) / (1.0 + (-sum - 0.7) * 4.0) * 0.3
+    } else {
+        sum
+    }
+}
+
 /// AudioQueue の出力コールバック: リングから必要分だけ取り出して埋める。
 /// 不足分は無音で埋める。滞留が目標を超えているときは線形補間でわずかに
 /// 速く読み(リサンプル追い込み)、波形を切らないまま遅延を調整する
@@ -1216,30 +1256,14 @@ unsafe extern "C" fn aq_callback(
                         DROP_BYTES.fetch_add(n as u64, Ordering::Relaxed);
                         rb.drain(..n);
                     }
-                    let take = (rb.len().min(cap)) & !3usize;
-                    let dst_f = dst as *mut f32;
-                    // ベンチ(ループ4): VecDequeのサンプル毎インデックスより
-                    // drain->Vec+chunks_exact(4) が p50 750->500 ns / 合計 1.51ms->0.99ms
-                    let mut tmp = Vec::with_capacity(take);
-                    tmp.extend(rb.drain(..take));
-                    for (i, chunk) in tmp.chunks_exact(4).enumerate() {
-                        let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        let cur = dst_f.add(i).read();
-                        // ソフト飽和: 0.7 までは素通し、超えた分は滑らかに抑える。
-                        // 単純な clamp は波形を平らに切って強い歪み(音割れ)になる
-                        let sum = cur + s;
-                        let out = if sum > 0.7 {
-                            0.7 + (sum - 0.7) / (1.0 + (sum - 0.7) * 4.0) * 0.3
-                        } else if sum < -0.7 {
-                            -0.7 - (-sum - 0.7) / (1.0 + (-sum - 0.7) * 4.0) * 0.3
-                        } else {
-                            sum
-                        };
-                        dst_f.add(i).write(out);
-                    }
-                    rb.drain(..take);
-                    if take > filled {
-                        filled = take;
+                    // 取り出しと加算は純関数へ切り出す。以前は同じ範囲を 2 回
+                    // drain していたため、在庫が 2×cap 未満のとき 2 回目が範囲外
+                    // panic し(コールバックは extern "C" なので abort)、在庫が
+                    // 多いときは 2 倍速で消費して音が欠けていた
+                    let out = std::slice::from_raw_parts_mut(dst as *mut f32, cap / 4);
+                    let taken = mix_lane_b(out, &mut rb, cap);
+                    if taken > filled {
+                        filled = taken;
                     }
                 }
             }
@@ -1902,5 +1926,100 @@ mod output_tests {
             (ms_16kb - target_16kb).abs() / target_16kb < 0.01,
             "16KB latency {} ms, expected {} ±1%", ms_16kb, target_16kb
         );
+    }
+
+    // -- 第2レーン(Android)の取り出しと加算 --
+    // 二重 drain(634f761 の perf ループ)で、在庫が 2×cap 未満のときに再生
+    // コールバックが範囲外 panic → abort していた件の回帰防止
+
+    fn lane_b_ring(samples: &[f32]) -> std::collections::VecDeque<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    /// 従来実装(コールバック内に直接書かれていた式そのまま)のリファレンス
+    fn reference_lane_b(dst: &mut [f32], bytes: &[u8], cap: usize) -> usize {
+        let take = (bytes.len().min(cap)) & !3usize;
+        for (i, chunk) in bytes[..take].chunks_exact(4).enumerate() {
+            let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let sum = dst[i] + s;
+            dst[i] = if sum > 0.7 {
+                0.7 + (sum - 0.7) / (1.0 + (sum - 0.7) * 4.0) * 0.3
+            } else if sum < -0.7 {
+                -0.7 - (-sum - 0.7) / (1.0 + (-sum - 0.7) * 4.0) * 0.3
+            } else {
+                sum
+            };
+        }
+        take
+    }
+
+    #[test]
+    fn lane_b_takes_one_batch_even_when_stock_is_below_two_caps() {
+        // 落ちていた条件: 在庫 1.375×cap(2×cap 未満)。1 回だけ取り出して残す
+        let cap = 64usize;
+        let mut ring = lane_b_ring(&[0.25f32; 22]); // 88 バイト
+        assert_eq!(ring.len(), 88);
+        let mut dst = vec![0.0f32; cap / 4];
+        let taken = mix_lane_b(&mut dst, &mut ring, cap);
+        assert_eq!(taken, cap);
+        // 2 回目を drain していたらここで範囲外 panic になる
+        assert_eq!(ring.len(), 88 - cap);
+        assert!(dst.iter().all(|s| *s == 0.25));
+
+        // 在庫が cap 未満なら全部取り出して空になる(不足分はゼロのまま)
+        let mut ring = lane_b_ring(&[0.5f32; 10]); // 40 バイト
+        let mut dst = vec![0.0f32; cap / 4];
+        assert_eq!(mix_lane_b(&mut dst, &mut ring, cap), 40);
+        assert!(ring.is_empty());
+        assert!(dst[..10].iter().all(|s| *s == 0.5));
+        assert!(dst[10..].iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn lane_b_consumes_exactly_cap_bytes_from_a_deep_ring() {
+        let cap = 32usize;
+        let mut ring = lane_b_ring(&[0.125f32; 24]); // 96 バイト = 3×cap
+        let mut dst = vec![0.0f32; cap / 4];
+        assert_eq!(mix_lane_b(&mut dst, &mut ring, cap), cap);
+        assert_eq!(ring.len(), 2 * cap);
+        // 続くコールバックでも同じ量ずつしか減らない(2 倍速で消費しない)
+        assert_eq!(mix_lane_b(&mut dst, &mut ring, cap), cap);
+        assert_eq!(mix_lane_b(&mut dst, &mut ring, cap), cap);
+        assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn lane_b_keeps_frame_alignment_and_never_splits_a_sample() {
+        // 4 バイト(1 サンプル)境界へ丸める従来の扱いを維持する。
+        // L/R が混ざらないこと(偶数=左・奇数=右)も値で確かめる
+        let mut ring = lane_b_ring(&[0.125, 0.25, 0.375]); // 12 バイト = 1.5 フレーム
+        let mut dst = vec![0.0f32; 2];
+        assert_eq!(mix_lane_b(&mut dst, &mut ring, 8), 8); // 1 フレームだけ
+        assert_eq!(dst, vec![0.125, 0.25]);
+        assert_eq!(ring.len(), 4); // 端数フレームは次回へ
+        // cap が 4 の倍数でないときも 4 バイト境界へ丸める
+        let mut ring = lane_b_ring(&[0.125, 0.25, 0.375]);
+        let mut dst = vec![0.0f32; 3];
+        assert_eq!(mix_lane_b(&mut dst, &mut ring, 10), 8);
+        assert_eq!(ring.len(), 4);
+        assert_eq!(dst, vec![0.125, 0.25, 0.0]);
+    }
+
+    #[test]
+    fn lane_b_addition_and_soft_saturation_match_the_previous_formula() {
+        // 素通り域(±0.7 以内)と飽和域(両側)をまたぐ値を突き合わせる
+        let base = [0.5f32, -0.5, 0.0, 0.69, -0.69, 0.7, -0.7, 0.6];
+        let add = [0.1f32, -0.1, 0.75, -0.75, 0.2, -0.2, 1.5, -1.5];
+        let add_bytes: Vec<u8> = add.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let cap = add.len() * 4;
+        let mut got = base;
+        let mut want = base;
+        let mut ring = lane_b_ring(&add);
+        assert_eq!(mix_lane_b(&mut got, &mut ring, cap), cap);
+        assert_eq!(reference_lane_b(&mut want, &add_bytes, cap), cap);
+        for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "sample {i}: {g} != {w}");
+        }
+        assert!(ring.is_empty());
     }
 }

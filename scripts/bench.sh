@@ -21,10 +21,20 @@ pick() { # pick <text> <regex>
   printf '%s\n' "$1" | grep -oE "$2" | head -1
 }
 
+# 計測コマンド自体の失敗を回帰として扱う。数値を読めないまま「回帰なし」で
+# 通過させないための門(--check のときだけ判定する)
+check_cmd() { # check_cmd <exit-code> <label>
+  [ "$CHECK" = 1 ] || return 0
+  [ "$1" -eq 0 ] && return 0
+  echo "  [FAIL] $2: 計測コマンドが失敗しました(exit $1)"
+  FAIL=1
+}
+
 check_min() { # check_min <name> <value> <min>
   local name=$1 value=$2 min=$3
   if [ -z "$value" ]; then
-    echo "  [warn] $name: 数値を読めませんでした(計測器の出力形式を確認)"
+    echo "  [FAIL] $name: 数値を読めませんでした(計測器の出力形式を確認)"
+    FAIL=1
     return
   fi
   if awk "BEGIN{exit !($value < $min)}"; then
@@ -38,7 +48,8 @@ check_min() { # check_min <name> <value> <min>
 check_max() { # check_max <name> <value> <max>
   local name=$1 value=$2 max=$3
   if [ -z "$value" ]; then
-    echo "  [warn] $name: 数値を読めませんでした(計測器の出力形式を確認)"
+    echo "  [FAIL] $name: 数値を読めませんでした(計測器の出力形式を確認)"
+    FAIL=1
     return
   fi
   if awk "BEGIN{exit !($value > $max)}"; then
@@ -50,48 +61,58 @@ check_max() { # check_max <name> <value> <max>
 }
 
 say "proto エンコード/デコード"
-OUT=$(cargo run --release --quiet --example perf-input 2>&1 | tail -5)
+RAW=$(cargo run --release --quiet --example perf-input 2>&1); RC=$?
+OUT=$(printf '%s\n' "$RAW" | tail -5)
 printf '%s\n' "$OUT"
 ENC=$(pick "$OUT" 'encode: p50=[0-9]+' | grep -oE '[0-9]+$')
 DEC=$(pick "$OUT" 'decode: p50=[0-9]+' | grep -oE '[0-9]+$')
 if [ "$CHECK" = 1 ]; then
+  check_cmd "$RC" "proto"
   check_max "encode p50(ns)" "$ENC" 5000
   check_max "decode p50(ns)" "$DEC" 5000
 fi
 
 say "bulk 転送(loopback 64MB)"
-OUT=$(cargo run --release --quiet --example perf-bulk 2>&1 | tail -5)
+RAW=$(cargo run --release --quiet --example perf-bulk 2>&1); RC=$?
+OUT=$(printf '%s\n' "$RAW" | tail -5)
 printf '%s\n' "$OUT"
 MBPS=$(pick "$OUT" '\[256KB\].*=> [0-9.]+ MB/s' | grep -oE '[0-9.]+ MB/s' | grep -oE '^[0-9.]+')
 if [ "$CHECK" = 1 ]; then
+  check_cmd "$RC" "bulk"
   check_min "転送 256KB(MB/s)" "$MBPS" 30
 fi
 
 say "小ファイル多数(4KB)"
-OUT=$(cargo run --release --quiet --example perf-smallfiles 2>&1 | tail -5)
+RAW=$(cargo run --release --quiet --example perf-smallfiles 2>&1); RC=$?
+OUT=$(printf '%s\n' "$RAW" | tail -5)
 printf '%s\n' "$OUT"
 FPS=$(pick "$OUT" 'files/s=[0-9]+' | grep -oE '[0-9]+$')
 if [ "$CHECK" = 1 ]; then
+  check_cmd "$RC" "smallfiles"
   check_min "files/s" "$FPS" 1000
 fi
 
 say "履歴の保存 I/O(50件×8KB)"
-OUT=$(cargo run --release --quiet --example perf-history 2>&1 | grep -v '^\[history\]' | tail -6)
+RAW=$(cargo run --release --quiet --example perf-history 2>&1); RC=$?
+OUT=$(printf '%s\n' "$RAW" | grep -v '^\[history\]' | tail -6)
 printf '%s\n' "$OUT"
 TOB=$(pick "$OUT" 'to_bytes\(ロック保持分\): p50=[0-9]+' | grep -oE '[0-9]+$')
 SAVE=$(pick "$OUT" 'save_to: p50=[0-9]+' | grep -oE '[0-9]+$')
 if [ "$CHECK" = 1 ]; then
+  check_cmd "$RC" "history"
   check_max "to_bytes p50(ns)" "$TOB" 5000000
   check_max "save_to p50(ns)" "$SAVE" 20000000
 fi
 
 say "画像経路(4K 1枚の分解計測)"
-OUT=$(cargo test -p knit-mac --release perf_ -- --nocapture 2>&1 | grep '^\[perf\]' | head -8)
+RAW=$(cargo test -p knit-mac --release perf_ -- --nocapture 2>&1); RC=$?
+OUT=$(printf '%s\n' "$RAW" | grep '^\[perf\]' | head -8)
 printf '%s\n' "$OUT"
 PNG=$(pick "$OUT" 'B dib_to_png 4K: p50=[0-9]+' | grep -oE '[0-9]+$')
 DISK=$(pick "$OUT" 'D write bmp 33MB to disk: p50=[0-9]+' | grep -oE '[0-9]+$')
 if [ "$CHECK" = 1 ]; then
   # 単位は µs
+  check_cmd "$RC" "画像経路"
   check_max "PNG 全体 p50(µs)" "$PNG" 2000000
   check_max "33MB 書き込み p50(µs)" "$DISK" 3000000
 fi

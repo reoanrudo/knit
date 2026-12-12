@@ -30,7 +30,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     GetCursorPos, GetMessageW, LoadIconW, LoadImageW, PostMessageW, RegisterClassW,
-    SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow,
+    TrackPopupMenu, TranslateMessage,
     HMENU, IMAGE_ICON, LR_LOADFROMFILE, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_HIDE, SW_SHOW,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP,
     WM_NULL, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CHILD, WS_VISIBLE,
@@ -309,6 +310,9 @@ const NIIF_INFO: u32 = 0x01;
 
 static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
 static TRAY_HICON: AtomicUsize = AtomicUsize::new(0);
+/// explorer.exe の再起動を知らせるブロードキャスト(TaskbarCreated)の
+/// メッセージ ID。0 は「登録できなかった」= 再登録の合図を受け取れない
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TRAY_HINST: AtomicUsize = AtomicUsize::new(0);
 static STATUS_HWND: AtomicUsize = AtomicUsize::new(0);
 static LABEL_STATE: AtomicUsize = AtomicUsize::new(0);
@@ -428,6 +432,42 @@ fn tray_status_text() -> String {
     format!("Knit・{conn}{rtt_s}{route}{history_s}{xfer_s}")
 }
 
+/// トレイアイコンを登録し直す(NIM_ADD)。起動時と、explorer.exe の再起動
+/// (TaskbarCreated)を受けたときに呼ぶ。アイコンの追加はここ 1 箇所にまとめ、
+/// 起動と再登録で同じ内容(MESSAGE/ICON/TIP)を積む
+unsafe fn add_tray_icon(hwnd: HWND, icon: *mut core::ffi::c_void) -> bool {
+    let mut nid = std::mem::zeroed::<NotifyIconData>();
+    nid.cb_size = std::mem::size_of::<NotifyIconData>() as u32;
+    nid.hwnd = hwnd;
+    nid.u_id = 1;
+    nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.u_callback_message = WM_TRAY;
+    // 再登録では必ずアイコンを載せ直す(explorer 側の古いハンドルは無効)
+    nid.h_icon = if icon.is_null() {
+        load_tray_icon()
+    } else {
+        icon
+    };
+    wide_into(&mut nid.sz_tip, &tray_status_text());
+    Shell_NotifyIconW(NIM_ADD, &mut nid) != 0
+}
+
+/// ツールチップ・バルーンを NIM_MODIFY で更新する。explorer.exe の再起動で
+/// アイコンが消えていると MODIFY は 0 を返すため、そのときは NIM_ADD から
+/// やり直してから更新する(旧実装は戻り値を捨て、アイコンが戻らなかった)
+unsafe fn modify_tray_icon(nid: &mut NotifyIconData) -> bool {
+    if Shell_NotifyIconW(NIM_MODIFY, nid) != 0 {
+        return true;
+    }
+    let hwnd = TRAY_HWND.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return false;
+    }
+    let icon = TRAY_HICON.load(Ordering::Relaxed) as *mut core::ffi::c_void;
+    // 追加し直しても目的の更新は済んでいないので、成功したらもう一度 MODIFY する
+    add_tray_icon(hwnd, icon) && Shell_NotifyIconW(NIM_MODIFY, nid) != 0
+}
+
 /// バルーン通知(接続/切断の可視化)。どのスレッドからでも呼べる
 pub fn notify(title: &str, text: &str) {
     unsafe {
@@ -443,7 +483,7 @@ pub fn notify(title: &str, text: &str) {
         nid.dw_info_flags = NIIF_INFO;
         wide_into(&mut nid.sz_info_title, title);
         wide_into(&mut nid.sz_info, text);
-        Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+        modify_tray_icon(&mut nid);
     }
 }
 
@@ -458,7 +498,7 @@ unsafe fn update_tip() {
     nid.u_id = 1;
     nid.u_flags = NIF_TIP;
     wide_into(&mut nid.sz_tip, &tray_status_text());
-    Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+    modify_tray_icon(&mut nid);
 }
 
 unsafe extern "system" fn tray_wndproc(
@@ -486,6 +526,18 @@ unsafe extern "system" fn tray_wndproc(
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         };
+    }
+    // explorer.exe の再起動: トレイアイコンは破棄される。Windows は再登録の
+    // 合図(TaskbarCreated)をブロードキャストするため、受けたら登録し直す
+    // (これが無いと、以降の MODIFY は相手不在で失敗し続ける)
+    if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
+        let icon = TRAY_HICON.load(Ordering::Relaxed) as *mut core::ffi::c_void;
+        if add_tray_icon(hwnd, icon) {
+            eprintln!("[tray] explorer の再起動を検知し、トレイアイコンを登録し直しました");
+        } else {
+            eprintln!("[tray] explorer 再起動後のトレイアイコン再登録に失敗しました");
+        }
+        return 0;
     }
     match msg {
         WM_TRAY => {
@@ -1733,20 +1785,20 @@ unsafe fn tray_loop() {
         eprintln!("[tray] セッション通知の登録に失敗(ロック連動は無効)");
     }
 
-    let mut nid = std::mem::zeroed::<NotifyIconData>();
-    nid.cb_size = std::mem::size_of::<NotifyIconData>() as u32;
-    nid.hwnd = hwnd;
-    nid.u_id = 1;
-    nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    nid.u_callback_message = WM_TRAY;
-    nid.h_icon = icon;
-    wide_into(&mut nid.sz_tip, &tray_status_text());
-    if Shell_NotifyIconW(NIM_ADD, &mut nid) == 0 {
+    // explorer.exe の再起動でアイコンは破棄される。再登録の合図を受け取れるよう、
+    // メッセージ ID を先に取っておく(取れないと以降の再登録ができない)
+    let taskbar_created = wide("TaskbarCreated");
+    TASKBAR_CREATED.store(
+        RegisterWindowMessageW(taskbar_created.as_ptr()),
+        Ordering::Relaxed,
+    );
+    if add_tray_icon(hwnd, icon) {
+        eprintln!("[tray] タスクトレイに常駐しました");
+    } else {
         eprintln!("[tray] Shell_NotifyIconW 失敗(トレイなしで継続)");
         return;
     }
     SetTimer(hwnd, 1, 1000, None);
-    eprintln!("[tray] タスクトレイに常駐しました");
     // デバッグ/スクリーンショット検証用: KNIT_STATUS_SHOW=1 で起動時に窓を開く
     if UI_PREVIEW.load(Ordering::Relaxed)
         || crate::JUST_REGISTERED.load(Ordering::Relaxed)

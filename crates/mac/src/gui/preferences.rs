@@ -237,30 +237,20 @@ pub(super) fn apply_remote(json: &str) {
 }
 
 fn write_to(path: &std::path::Path, value: &Value) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("保存先がありません"))?;
-    // 外部への書き出し先の既存権限を変えない。専用設定ディレクトリだけを保護する。
+    // 外部への書き出し先(書き出し先ディレクトリ)の既存権限を変えない。
+    // 専用設定ディレクトリを新しく作ったときだけ保護する。
     let existed = parent.exists();
     std::fs::create_dir_all(parent)?;
     if !existed {
         knit_common::history::restrict_dir(parent);
     }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    // 履歴と同じく 0600 で作成する(作成後に chmod する方式だと共有 Mac で
-    // 僅かな時間他ユーザーに読まれる窓が残る)
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(tmp, path)
+    // 一時ファイル(pid+連番・0600・fsync・rename)は共通実装へ任せる。以前は
+    // pid 固定名を truncate 付きで開いていたため、同じ pid の別保存や同時に
+    // 走った別プロセスと衝突し得た(共通実装は create_new ではないが連番で分ける)
+    knit_common::persist::write_atomic(path, serde_json::to_string_pretty(value)?.as_bytes())
 }
 
 /// 壊れた preferences.json で起動した時の保存状態行の文言(純粋関数・単体テストで
@@ -527,6 +517,47 @@ mod tests {
         assert!(child.status.success(),"child failed: {}",String::from_utf8_lossy(&child.stderr));
         assert_eq!(std::fs::read(&file).unwrap(),b"original-settings","test save entrypoints must not write even an explicitly isolated HOME");
         std::fs::remove_file(&file).unwrap();std::fs::remove_dir(&config).unwrap();std::fs::remove_dir(home.join(".config")).unwrap();std::fs::remove_dir(&home).unwrap();
+    }
+
+    /// 保存は共通のアトミック書き込み経由: 一時ファイルが残らず、既存の設定
+    /// ファイルを置き換えても内容が壊れない。書き出し先の**既存**ディレクトリの
+    /// 権限は変えない(専用設定ディレクトリを新しく作ったときだけ保護する)
+    #[test]
+    fn save_leaves_no_temp_file_and_keeps_existing_directory_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "knit-prefs-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let path = dir.join("preferences.json");
+        write_to(&path, &json!({"version": 1})).unwrap();
+        write_to(&path, &json!({"version": 1, "hotkey": 5})).unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, vec!["preferences.json".to_string()], "一時ファイルは残さない");
+        let loaded: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(loaded["hotkey"], json!(5), "置き換え後は新しい内容");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "設定ファイルは所有者のみ"
+        );
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o750,
+            "既存ディレクトリの権限は変えない"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 書き出し→読み込みのラウンドトリップ。読み込みは version 1 の形式だけを

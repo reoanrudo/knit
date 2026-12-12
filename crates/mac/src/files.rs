@@ -662,15 +662,21 @@ pub(crate) fn mac_on_bulk(e: bulk::Event) {
             drag_id: Some(id),
             failed,
             denied,
+            disposable,
             ..
         } => {
             report_failed_files(&failed);
+            let count = paths.len();
+            // 受領応答は「引き継げたか」を確定してから送る。先に受理と答えると、
+            // 受信側が全件破棄しても送信側は届いたものとして扱ってしまう。
+            // disposable は Overwrite で元からあった実体を含まないため、
+            // 引き継げなかったときだけ片付ける(電文の形は従来のまま)
+            let carried = incoming_drag::receive(id, paths, disposable);
             send_msg(&Msg::XferAck {
-                accepted: paths.len(),
-                rejected: failed.len(),
+                accepted: if carried { count } else { 0 },
+                rejected: if carried { failed.len() } else { count + failed.len() },
                 scope: denied > 0,
             });
-            incoming_drag::receive(id, paths);
         }
         bulk::Event::Files {
             paths,

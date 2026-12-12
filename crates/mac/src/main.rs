@@ -620,7 +620,7 @@ pub fn send_msg_reported(msg: &Msg) -> bool {
 }
 /// 表示用のリリースバージョン(設定ウィンドウ等)
 pub const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
-const BUILD_ID: &str = "build-20261028-160758-467725a";
+const BUILD_ID: &str = "build-20261212-002544-820f7fc";
 
 /// ロックを取得できない場合は起動しない。保持する File は main の寿命まで生きる。
 fn acquire_instance_lock() -> std::io::Result<std::fs::File> {
@@ -832,6 +832,13 @@ mod persist_log_tests {
     }
 }
 
+/// GUI を使わない起動か(--no-gui / KNIT_NO_GUI=1)。二重起動のロック失敗を
+/// 通知するかどうかの判定にも使う(HOME 既定の判定を2箇所に書かない)
+fn starts_without_gui(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--no-gui")
+        || envutil::get("KNIT_NO_GUI").is_some_and(|v| v == "1")
+}
+
 fn instance_lock_required(args: &[String]) -> bool {
     // プレビューは通信も常駐メニューも持たない。通常起動の回避フラグは認めない。
     if args.iter().any(|a| matches!(a.as_str(), "--preview-ui" | "--preview-setup")) {
@@ -920,6 +927,16 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("[error] 二重起動を防止できないため起動を中止します: {e}");
+                // Finder から起動すると stderr が見えず「何も起きずに終わる」。
+                // すぐ下の KNIT_TOKEN が短いときと同じ導線で通知センターにも出す
+                // (通知は非同期発火のため、表示される時間だけ待ってから終える)
+                if !starts_without_gui(&args) {
+                    notify(
+                        "Knit",
+                        "二重起動を防ぐための確認ができないため起動できません。ほかのKnitが起動していないか、設定フォルダの権限を確認してください",
+                    );
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
                 return;
             }
         }
@@ -1002,8 +1019,7 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(PORT);
     // 既存のenvを優先。新規利用者だけOS保護の接続キーと初回導入を使用する。
-    let no_gui = args.iter().any(|a| a == "--no-gui")
-        || envutil::get("KNIT_NO_GUI").is_some_and(|v| v == "1");
+    let no_gui = starts_without_gui(&args);
     let mut registered_now = false;
     // トークンは双方向の共有鍵。ハンドシェイクの成否が oracle になるため短い
     // トークンは LAN 内の総当たりで破られる。128bit 相当(32 文字)を下限に
@@ -1081,12 +1097,14 @@ fn main() {
     };
 
     // 端末別資格の台帳を開く(master=解決済みトークン)。失敗しても起動は続く
-    // 同名衝突の扱い(既定 rename)。環境変数が優先し、保存済みの設定があれば上書きする
-    if let Ok(v) = std::env::var("KNIT_COLLISION") {
-        knit_common::files::set_collision(knit_common::files::Collision::from_label(&v));
-    }
+    // 同名衝突の扱い(既定 rename)。保存済みの設定を先に当て、その後に環境変数・
+    // ~/.config/knit/env の KNIT_COLLISION で上書きする(Windows 側と同じ順序)。
+    // std::env::var では env ファイルを読めないため envutil::get を使う
     let saved_collision = crate::desktop_settings::snapshot().collision;
     knit_common::files::set_collision(knit_common::files::Collision::from_label(&saved_collision));
+    if let Some(v) = envutil::get("KNIT_COLLISION") {
+        knit_common::files::set_collision(knit_common::files::Collision::from_label(&v));
+    }
     eprintln!(
         "[file] 同名衝突の扱い: {}",
         knit_common::files::collision().label()
@@ -1672,11 +1690,13 @@ fn main() {
                 knit_common::doctor::note("隠れたままのカーソルを復元しました");
             }
             // タップ健全性: システムがタイムアウトでタップを無効化した際、
-            // 無効化通知を取り逃しても 1 秒毎の冪等な再 enable で必ず復帰させる
+            // 無効化通知を取り逃しても 1 秒毎の冪等な再 enable で必ず復帰させる。
+            // 実際に止まっていたときは、止まっている間に離されたキーの up も
+            // タップ側で送り直す(押しっぱなしの自動連打を防ぐ)
             if let Some(&tap) = TAP_PORT.get() {
                 if TAP_REARM_N.fetch_add(1, Ordering::Relaxed).is_multiple_of(7) {
                     // 150ms×7 ≒ 1秒毎
-                    unsafe { CGEventTapEnable(tap as CFMachPortRef, true) };
+                    tap::reenable_tap(tap as CFMachPortRef);
                 }
             }
             // ウォッチドッグ: WIN モード中にユーザーがマウスを動かしているのに
@@ -1781,8 +1801,7 @@ fn main() {
     // メニューバー GUI(既定ON。--no-gui / KNIT_NO_GUI=1 で CUI のみ)。
     // AppKit が使えない環境(ssh 由来のセッション等)では start() が失敗し、
     // 従来どおり CFRunLoop で継続する(タップはメインRunLoop共通モードのため共存可)
-    let no_gui = args.iter().any(|a| a == "--no-gui")
-        || envutil::get("KNIT_NO_GUI").is_some_and(|v| v == "1");
+    let no_gui = starts_without_gui(&args);
     if !no_gui && gui::start() {
         eprintln!("[gui] メニューバー常駐を開始しました");
         updater::start_background();

@@ -683,25 +683,53 @@ pub(crate) fn session(
                 // 再試行する(合計 最大4秒)
                 std::thread::spawn(move || {
                     let mut ok = false;
-                    for wait in [100u64, 200, 400, 700, 1100, 1600] {
-                        let state = knit_common::clipclock::device_state().lock().unwrap_or_else(|e| e.into_inner());
-                        if state.latest() != accepted || clipboard_seq() != expected_seq {
+                    for (attempt, wait) in [100u64, 200, 400, 700, 1100, 1600]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        // より新しいコピーが受理されていたら、その内容を上書きしない。
+                        // シーケンス番号の照合は最初の 1 回だけ行う: 2 回目以降は
+                        // 自分自身の書き込み(EmptyClipboard)で番号が変わるため、
+                        // 照合すると必ず打ち切り、失敗を誰にも伝えないまま終わる
+                        let still_latest = knit_common::clipclock::device_state()
+                            .lock()
+                            .map(|s| s.latest() == accepted)
+                            .unwrap_or_else(|e| e.into_inner().latest() == accepted);
+                        if clip_write_should_abort(
+                            attempt == 0,
+                            still_latest,
+                            clipboard_seq() == expected_seq,
+                        ) {
+                            if still_latest {
+                                println!(
+                                    "[clip] mac->win 直前にクリップボードが変わったため適用しません"
+                                );
+                            } else {
+                                println!(
+                                    "[clip] mac->win より新しいコピーが受理されたため書き込みを中止します"
+                                );
+                            }
                             return;
                         }
                         if clipboard_write_text(&text) {
                             ok = true;
                             break;
                         }
-                        drop(state);
                         std::thread::sleep(Duration::from_millis(wait));
                     }
                     if ok {
                         LAST_SYNC_SEQ.store(clipboard_seq(), Ordering::Relaxed);
                         println!("[clip] mac->win {} bytes", text.len());
                     } else {
+                        // 再試行を尽くしても書けなかった。Mac 側は同期済みで再送も
+                        // 来ないため、黙って消さず 1 回だけ通知する(本文は出さない)
                         println!(
                             "[clip] mac->win write failed (busy clipboard, err=0x{:08x})",
                             CLIP_OPEN_ERR.load(Ordering::Relaxed)
+                        );
+                        tray::notify(
+                            "Knit",
+                            "クリップボードを書き込めませんでした(他アプリが使用中)。少し待って、もう一度コピーしてください",
                         );
                     }
                 });
@@ -823,6 +851,15 @@ fn return_edge_position(
     (return_edge_hit(side, px, py, w, h)
         && crate::state::target_range_contains(range, position))
     .then_some(position)
+}
+
+/// 受信テキストのクリップボード書き込みを打ち切るか。
+/// - still_latest が false = より新しいコピーが受理された → 常に打ち切る
+/// - シーケンス番号の照合は最初の 1 回だけ。2 回目以降は自分自身の書き込み
+///   (EmptyClipboard)でも番号が変わるため、照合すると必ず打ち切り、書けなかった
+///   ことを誰にも伝えない無言の失敗になる
+fn clip_write_should_abort(first_attempt: bool, still_latest: bool, seq_matches: bool) -> bool {
+    !still_latest || (first_attempt && !seq_matches)
 }
 
 /// カーソルが Mac 側の境界(SIDE に応じた端)に達したら Mac へ復帰通知
@@ -948,3 +985,32 @@ mod return_edge_tests {
         assert_eq!(return_edge_dist(3, 500, 24, w, h), 24);
     }
 }
+
+#[cfg(test)]
+mod clip_write_tests {
+    use super::clip_write_should_abort;
+
+    /// より新しいコピーが受理されたら、何回目の試行でも打ち切る
+    /// (相手の新しい内容を古い受信テキストで上書きしない)
+    #[test]
+    fn newer_copy_aborts_on_every_attempt() {
+        assert!(clip_write_should_abort(true, false, true));
+        assert!(clip_write_should_abort(false, false, true));
+    }
+
+    /// 自分自身の書き込みでシーケンス番号が変わっても、2 回目以降は
+    /// 打ち切らない(旧実装は毎回照合して無言で return していた)
+    #[test]
+    fn own_write_sequence_change_aborts_only_on_first_attempt() {
+        assert!(clip_write_should_abort(true, true, false));
+        assert!(!clip_write_should_abort(false, true, false));
+    }
+
+    /// 状態が変わっていなければ書き込みを続ける
+    #[test]
+    fn unchanged_state_keeps_retrying() {
+        assert!(!clip_write_should_abort(true, true, true));
+        assert!(!clip_write_should_abort(false, true, true));
+    }
+}
+

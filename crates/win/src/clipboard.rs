@@ -42,6 +42,10 @@ pub(crate) static LAST_RECV_CLIP: std::sync::Mutex<Option<String>> = std::sync::
 pub(crate) static LAST_RECV_FILES: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub(crate) const CLIP_MAX_CHARS: usize = 1024 * 1024; // 1MB
+/// テキスト走査の上限(上限+1)。ちょうど上限までで打ち切ると、ASCII だけの
+/// 1MiB 超が「切り詰めた結果は上限以下」に見えて大きすぎる判定をすり抜け、
+/// 無言で先頭だけが Mac へ送られる。+1 文字まで見て超過を判定できるようにする
+const CLIP_SCAN_CHARS: usize = CLIP_MAX_CHARS + 1;
 /// Mac のクリップボード共有設定(Cfg で同期)。OFF の間は Windows からも送らない
 pub(crate) static CLIP_SHARE_W: AtomicBool = AtomicBool::new(true);
 /// Mac 側のファイル共有設定(Cfg.files の鏡像。版 15 以降)。false の間は
@@ -309,7 +313,9 @@ fn smart_secret_notify() {
 }
 
 /// 1MB 上限超過テキストの通知間引き(同じ巨大コピーが切替のたびに通知するのを
-/// 防ぐ。60 秒に 1 回)。文言は実際の文字数・サイズを含む共通の生成器を使う
+/// 防ぐ。60 秒に 1 回)。文言は実際の文字数・サイズを含む共通の生成器を使う。
+/// text は走査上限(CLIP_MAX_CHARS + 1 文字)で切れている場合があり、そのときの
+/// 文字数・バイト数は実際の値の下限(「以上」)を表す
 static BIG_TEXT_NOTIFY: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 fn big_text_notify(text: &str) {
     let due = {
@@ -398,7 +404,10 @@ pub(crate) fn sync_clipboard_to_mac() {
                         .lock()
                         .map(|g| g.as_deref() == Some(text.as_str()))
                         .unwrap_or(false);
-                    if !text.is_empty() && text.len() <= CLIP_MAX_CHARS && !echo {
+                    // 文字数とバイト数の両方で上限を見る(走査は上限+1文字で
+                    // 止めているため、ASCII の 1MiB 超もここで TooLarge になる)
+                    let class = clip_text_class(text.chars().count(), text.len());
+                    if !text.is_empty() && class == ClipTextClass::Ok && !echo {
                         // 実験的ガード: ローカル ollaya が動いていれば機密テキストを検査する。
                         // 無し・失敗は None=現行どおり送る。判定はこの同期スレッド内で完結
                         if knit_common::smartguard::looks_secret(&text) == Some(true) {
@@ -413,7 +422,7 @@ pub(crate) fn sync_clipboard_to_mac() {
                             .unwrap_or_else(|e| e.into_inner())
                             .local_copy(knit_common::clipclock::wall_ms());
                         let _ = tx.send(encode(&Msg::Clip { text, ts: Some(ts) }));
-                    } else if !text.is_empty() && text.len() > CLIP_MAX_CHARS {
+                    } else if !text.is_empty() && class == ClipTextClass::TooLarge {
                         // 1MB 超のテキストは Mac へ送れない。黙って落とすと「コピーしたのに
                         // 貼り付けられない」状態になるため、サイズ・文字数を伝える
                         big_text_notify(&text);
@@ -509,6 +518,24 @@ fn send_files_or_note(files: &[String]) {
     send_files_to_mac(files);
 }
 
+/// 読み取ったテキストが 1MB 上限を超えているか。文字数(走査上限)と
+/// UTF-8 バイト数(Mac へ送る実サイズ)の両方で見る。ASCII だけの 1MiB 超は
+/// 文字数でしか判別できず、日本語はバイト数で先に超えるため、片方だけでは
+/// 「大きすぎる」を取りこぼす
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipTextClass {
+    Ok,
+    TooLarge,
+}
+
+fn clip_text_class(chars: usize, bytes: usize) -> ClipTextClass {
+    if chars > CLIP_MAX_CHARS || bytes > CLIP_MAX_CHARS {
+        ClipTextClass::TooLarge
+    } else {
+        ClipTextClass::Ok
+    }
+}
+
 fn clipboard_read_text() -> ClipRead<String> {
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
@@ -524,8 +551,12 @@ fn clipboard_read_text() -> ClipRead<String> {
                 ClipRead::Missing
             } else {
                 locked = true;
+                // 確保された実体の範囲(GlobalSize/2 は NUL を含む u16 数)を
+                // 超えて読まない。壊れたデータでも過剰読みしないための上限
+                let cap = GlobalSize(h) / 2;
+                let max = cap.min(CLIP_SCAN_CHARS);
                 let mut len = 0usize;
-                while *p.add(len) != 0 && len < CLIP_MAX_CHARS {
+                while len < max && *p.add(len) != 0 {
                     len += 1;
                 }
                 ClipRead::Got(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
@@ -732,3 +763,45 @@ pub(crate) fn clipboard_write_dib(dib: &[u8]) -> bool {
         true
     }
 }
+
+#[cfg(test)]
+mod text_limit_tests {
+    use super::{clip_text_class, ClipTextClass, CLIP_MAX_CHARS, CLIP_SCAN_CHARS};
+
+    /// ちょうど上限(文字数・バイト数とも)は送ってよい。走査上限は上限+1で
+    /// なければ、ASCII の 1MiB 超を「上限ちょうど」と誤認する
+    #[test]
+    fn exactly_at_limit_is_ok_and_scan_stops_one_past() {
+        assert_eq!(
+            clip_text_class(CLIP_MAX_CHARS, CLIP_MAX_CHARS),
+            ClipTextClass::Ok
+        );
+        assert_eq!(CLIP_SCAN_CHARS, CLIP_MAX_CHARS + 1);
+    }
+
+    /// 1 文字でも超えたら TooLarge(ASCII だけの 1MiB 超が無言で先頭だけ
+    /// 送られる穴を塞ぐ)
+    #[test]
+    fn one_char_over_limit_is_too_large() {
+        assert_eq!(
+            clip_text_class(CLIP_MAX_CHARS + 1, CLIP_MAX_CHARS + 1),
+            ClipTextClass::TooLarge
+        );
+    }
+
+    /// 日本語混じりで文字数は上限未満でも、UTF-8 バイト数が上限を超えたら
+    /// TooLarge(上限はバイト数基準)
+    #[test]
+    fn japanese_bytes_over_limit_is_too_large() {
+        assert_eq!(
+            clip_text_class(CLIP_MAX_CHARS / 3, CLIP_MAX_CHARS + 1),
+            ClipTextClass::TooLarge
+        );
+        // 同じ文字数でもバイト数が上限以内なら送れる
+        assert_eq!(
+            clip_text_class(CLIP_MAX_CHARS / 3, CLIP_MAX_CHARS),
+            ClipTextClass::Ok
+        );
+    }
+}
+

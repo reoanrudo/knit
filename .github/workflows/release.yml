@@ -7,14 +7,18 @@ name: release
 on:
   push:
     tags: ["v*"]
-permissions:
-  contents: write
 jobs:
   macos:
     runs-on: macos-latest
+    # ビルドは読み取りだけで足りる。書き込み権限は publish にだけ与える
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # テストを通っていないコミットにタグを打っても公開されないよう、
+      # package(リリースビルド)より先にテストを回す
+      - run: cargo test --locked --workspace --exclude knit-win
       - run: bash scripts/package-mac.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -27,6 +31,8 @@ jobs:
     # (ローカル開発と同一手法)。ring(snow の依存)の C 部分に mingw の
     # コンパイラが必要なため brew で入れる
     runs-on: macos-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - run: brew install mingw-w64
@@ -43,12 +49,33 @@ jobs:
   publish:
     needs: [macos, windows]
     runs-on: ubuntu-latest
+    # リリースの作成にだけ書き込みが要る
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
           path: dist-all
+      - name: 配布物が揃っていることを確認する
+        # アップロードに失敗した片側だけが公開されるのを防ぐ。zip と .sha256 の
+        # 両方が存在し、空でないことを確かめてから release を作る
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          for base in "Knit-${VER}" "Knit-win-${VER}"; do
+            for ext in zip zip.sha256; do
+              f="dist-all/${base}.${ext}"
+              if [ ! -s "$f" ]; then
+                echo "配布物がありません、または空です: $f" >&2
+                exit 1
+              fi
+            done
+          done
+          ls -l dist-all
       - name: 署名付き更新情報(update.json)を作る
         # 署名鍵(Ed25519 の秘密鍵を16進で)はこのステップにだけ渡す。未登録なら update.json は作らない
         env:
@@ -57,7 +84,17 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ -z "${KNIT_UPDATE_SIGNING_KEY}" ]; then echo '署名鍵が未登録のため update.json は作りません'; exit 0; fi
+          if [ -z "${KNIT_UPDATE_SIGNING_KEY}" ]; then
+            echo '署名鍵が未登録のため update.json は作りません'
+            # 成功のまま終わるぶん、利用者へ更新が届かない状態をジョブ画面に残す
+            {
+              echo '### update.json を作成しませんでした'
+              echo ''
+              echo '署名鍵(KNIT_UPDATE_SIGNING_KEY)が未登録のため、署名付き更新情報 update.json を作っていません。'
+              echo '**このままでは利用者へ更新が届きません。**'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           trap 'rm -f "$RUNNER_TEMP/update.key"' EXIT
           VER="${TAG#v}"
           BASE="https://github.com/${REPO}/releases/download/${TAG}"

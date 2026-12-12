@@ -57,7 +57,16 @@
     /// 続きから送れる。旧側は未知の種別として無視する
     pub const RESUME_DROP: u8 = 10;
 
+    /// 1 フレーム書く。本体が MAX_FRAME を超える場合は、長さを書く前に
+    /// InvalidInput で断る(受信側の read_frame は上限超過を不正として経路を
+    /// 切るため、送れてしまったように見えるフレームを作らない)
     pub fn write_frame(w: &mut impl Write, kind: u8, body: &[u8]) -> std::io::Result<()> {
+        if body.len() > MAX_FRAME {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("frame too large: {} (limit {MAX_FRAME})", body.len()),
+            ));
+        }
         let mut head = [0u8; 5];
         head[0] = kind;
         head[1..].copy_from_slice(&(body.len() as u32).to_le_bytes());
@@ -472,8 +481,12 @@
         items
             .iter()
             .filter_map(|it| {
-                let (_, offset) =
-                    crate::files::find_partial(dir, &it.rel, it.size, it.mtime)?;
+                // 受信側の feed は無害化(sanitize_rel)後の rel で部分を引く。
+                // ここで生の rel のまま引くと、':' や '?' を含む名前だけ
+                // 毎回「部分なし」になり、続きから送れない(応答の rel は
+                // 送信側の照合キーなので生のまま返す)
+                let rel = crate::files::sanitize_rel(&it.rel)?;
+                let (_, offset) = crate::files::find_partial(dir, &rel, it.size, it.mtime)?;
                 Some(crate::proto::ResumePos {
                     rel: it.rel.clone(),
                     offset,
@@ -598,6 +611,45 @@
         send_entries_impl(w, entries, &[], drop, drag_id, cancel, progress)
     }
 
+    /// RESUME_DROP(明示中止の通知)を MAX_FRAME 以内の複数フレームへ分けて
+    /// 送る。受信側は RESUME_DROP ごとに列挙された項目の部分を捨てるので、
+    /// 分割しても意味は変わらない(同じ項目が複数回届いても冪等)。
+    /// 1 件だけで上限を超える(想定外に長い name)ときは、その項目だけを
+    /// 落として 1 行記録する: 経路を切る(送信は成功したのに受信側が
+    /// read_frame で不正として切断する)よりは、部分が掃除まで残る方が害が小さい
+    fn write_resume_drop(
+        w: &mut impl Write,
+        items: &[crate::proto::ResumeItem],
+    ) -> std::io::Result<()> {
+        let mut chunk: Vec<crate::proto::ResumeItem> = Vec::new();
+        // "[" + "]" の 2 バイトと、項目間の ',' を 1 件 1 バイト見込む
+        let mut estimate = 2usize;
+        let mut omitted = 0usize;
+        for it in items {
+            let item_len = serde_json::to_vec(it)?.len();
+            if item_len + 1 > MAX_FRAME - 2 {
+                omitted += 1;
+                continue;
+            }
+            if estimate + item_len + 1 > MAX_FRAME {
+                write_frame(w, RESUME_DROP, &serde_json::to_vec(&chunk)?)?;
+                chunk.clear();
+                estimate = 2;
+            }
+            chunk.push(it.clone());
+            estimate += item_len + 1;
+        }
+        if !chunk.is_empty() {
+            write_frame(w, RESUME_DROP, &serde_json::to_vec(&chunk)?)?;
+        }
+        if omitted > 0 {
+            eprintln!(
+                "[bulk] 中止通知が大きすぎるため {omitted} 件を省略しました(次回は先頭から送ります)"
+            );
+        }
+        Ok(())
+    }
+
     /// 中断した転送の続きから送る(版 18)。`offsets[i]` は entries[i] の
     /// 受信済みバイト数。0 より大きいときは FILE_BEGIN に offset と前置
     /// ハッシュを載せ、先頭のその分を読まずに飛ばす。
@@ -624,9 +676,9 @@
         let result =
             send_entries_impl(w, entries, offsets, drop, drag_id, &mut cancel, progress);
         if cancelled {
-            if let Ok(body) = serde_json::to_vec(&resume_items(entries)) {
-                let _ = write_frame(w, RESUME_DROP, &body);
-            }
+            // 1MiB(MAX_FRAME)を超える一覧でも経路を切られないよう、
+            // 収まる範囲で複数フレームに分けて送る
+            let _ = write_resume_drop(w, &resume_items(entries));
         }
         result
     }
@@ -872,6 +924,10 @@
         /// renamed は同名衝突で「名前 (n)」として保存した件数(通知の案内用)。
         /// denied はこの端末の共有設定で受け取りを拒否したファイル数(版 15 以降。
         /// 呼び出し側は相手へ XferAck で知らせる)
+        /// disposable は「このバッチが新規に作った実体」で、ドラッグ中断時に
+        /// 消してよい物。同名衝突の Overwrite で元からあったファイル・フォルダを
+        /// 再利用した場合は入らない(中断で元の実体を巻き込まないため)。
+        /// 既定の Rename では paths と一致する
         Files {
             paths: Vec<PathBuf>,
             drop: bool,
@@ -883,13 +939,15 @@
             /// 衝突ポリシー Overwrite で既存を置き換えた件数
             replaced: usize,
             denied: usize,
+            /// このバッチが新規に作った実体(中断時に消してよい物)
+            disposable: Vec<PathBuf>,
         },
         /// バッチ全体がこの端末の共有設定で拒否された(files=false)。
         /// 受け側は何も保存していない。呼び出し側は相手へ XferAck で知らせる
         Denied { files: usize },
         /// バッチの途中で切断・中止された(Receiver の Drop で発火)。
         /// saved は FILE_END まで完了して保存済みの件数。ドラッグ経路は
-        /// Drop 時に全削除されるため発火しない
+        /// Drop 時にこのバッチが作った実体を片付けるため発火しない
         Interrupted { saved: usize },
         Image(Vec<u8>),
     }
@@ -952,6 +1010,9 @@
         skipped: usize,
         /// Overwrite で既存を置き換えた件数(BATCH_END で報告)
         replaced: usize,
+        /// このバッチが新規に作った実体(中断時に消してよい物)。Overwrite で
+        /// 元からあったパスを再利用した実体は入れない
+        disposable: Vec<PathBuf>,
         /// 中断した転送の続きを受ける(版 18)。オフのときは従来どおり
         /// 途中の実体を捨てる
         resume: bool,
@@ -981,6 +1042,7 @@
                 collision: None,
                 skipped: 0,
                 replaced: 0,
+                disposable: Vec::new(),
                 resume: false,
                 on_interrupted: None,
                 rx_hook: None,
@@ -1164,6 +1226,7 @@
                             self.skipped += 1;
                             return None;
                         }
+                        let existed = reserved.existed;
                         let final_path = reserved.path;
                         match std::fs::create_dir_all(&final_path) {
                             Ok(()) => {
@@ -1174,7 +1237,12 @@
                                     self.created_dirs.push(final_path.clone());
                                 }
                                 crate::files::sync_dir(final_path.parent().unwrap_or(&self.dir));
-                                self.paths.push(final_path);
+                                self.paths.push(final_path.clone());
+                                // Overwrite で元からあったフォルダを使った場合は
+                                // 中断時に消してはいけない(中身ごと消える)
+                                if !existed {
+                                    self.disposable.push(final_path);
+                                }
                             }
                             Err(_) => fail(self, &rel, "フォルダを作成できません"),
                         }
@@ -1439,6 +1507,12 @@
                                         if let Some(last) = self.paths.last_mut() {
                                             *last = actual.clone();
                                         }
+                                        // Overwrite で元からあったファイルを
+                                        // 置き換えた実体は消さない(中断しても
+                                        // 受信した内容は残す)
+                                        if !replace {
+                                            self.disposable.push(actual.clone());
+                                        }
                                         // 公開した名前をディレクトリごとディスクへ
                                         crate::files::sync_dir(
                                             actual.parent().unwrap_or(&self.dir),
@@ -1467,6 +1541,7 @@
                     let renamed = std::mem::take(&mut self.renamed);
                     let skipped = std::mem::take(&mut self.skipped);
                     let replaced = std::mem::take(&mut self.replaced);
+                    let disposable = std::mem::take(&mut self.disposable);
                     let drop = std::mem::replace(&mut self.drop, false);
                     let drag_id = self.drag_id.take();
                     // 受信失敗で0件でも、操作IDを返して準備待ちを取り消せるようにする。
@@ -1486,6 +1561,7 @@
                             skipped,
                             replaced,
                             denied: 0,
+                            disposable,
                         });
                     }
                 }
@@ -1523,12 +1599,19 @@
                 self.discard_open_file("");
             }
             if self.drag_id.is_some() {
-                for p in self.paths.drain(..) {
+                // 消してよいのはこのバッチが新規に作った実体だけ。Overwrite で
+                // 元からあったファイル・フォルダのパスを再利用した場合は、
+                // 利用者の既存の実体(フォルダなら中身ごと)を巻き込まない
+                for p in self.disposable.drain(..) {
                     // 空フォルダ(版 15)もキャンセル時には片付ける
                     if std::fs::remove_file(&p).is_err() {
                         let _ = std::fs::remove_dir_all(&p);
                     }
                 }
+                // 消した実体を paths からも外す: cleanup_created_dirs は
+                // 「公開済みの実体の親」を残す判定なので、消えた実体の親を
+                // 残すと、このバッチが作った空ディレクトリが片付かなくなる
+                self.paths.retain(|p| p.exists());
                 // 全件消した後、このバッチで作った空ディレクトリも片付ける
                 self.cleanup_created_dirs();
             } else if !self.paths.is_empty() {
@@ -1754,8 +1837,16 @@
         }
     }
 
+    /// 中断した転送の部分ファイルの保持期限。起動時と常駐中の掃除で同じ値を
+    /// 使う(7 日)。長すぎると溜まり、短すぎると続きから送れない
+    pub const PARTIAL_TTL_SECS: u64 = 7 * 24 * 3600;
+
     fn spawn_reader(ep: &'static Endpoint, s: crate::secure::Reader, gen: u64, reply_keepalive: bool) {
         std::thread::spawn(move || {
+            // 常駐中も期限切れの部分を掃除する(起動時の 1 回だけでは、24 時間
+            // 動き続ける運用で .knit-resume が溜まり続ける)。実行間隔の判定は
+            // files 側が持つ(1 時間に 1 回まで)
+            crate::files::purge_expired_partials_periodically(&ep.dir, PARTIAL_TTL_SECS);
             let mut r = std::io::BufReader::with_capacity(CHUNK + 16, s);
             // 版 18: 中断した転送の部分を保持して続きから受ける
             // (送信側が問い合わせてこない相手では、従来どおり捨てる動作になる)
@@ -1830,6 +1921,7 @@
                             renamed,
                             skipped,
                             replaced,
+                            disposable,
                             ..
                         } => Event::Files {
                             paths,
@@ -1840,6 +1932,7 @@
                             skipped,
                             replaced,
                             denied: denied_files,
+                            disposable,
                         },
                         other => other,
                     };

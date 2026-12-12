@@ -26,11 +26,26 @@ pub(super) static TEST_PROFILE_DIR: std::sync::Mutex<Option<std::path::PathBuf>>
     std::sync::Mutex::new(None);
 pub(super) fn restore() {
     let Ok(path) = path() else { return };
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(bytes) = std::fs::read(&path) else {
         return;
     };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return;
+    let value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            // 黙って既定値で起動すると、次の保存で壊れたファイルを上書きして
+            // 救出材料を失う。退避してから既定値で続ける(通知はしない)
+            // 退避先のパスは出さない(ログに置き場の詳細を残さない)
+            let saved = knit_common::persist::quarantine(&path);
+            eprintln!(
+                "[prefs] 設定を読めません({e})。{}既定値で起動します",
+                if saved.is_some() {
+                    "壊れた内容は .corrupt へ退避しました。"
+                } else {
+                    ""
+                }
+            );
+            return;
+        }
     };
     if let Some(enabled) = value["audio_enabled"].as_bool() {
         crate::audio::AUDIO_ENABLED.store(enabled, Ordering::Relaxed);
@@ -275,30 +290,28 @@ pub(super) fn set_host_mode(on: bool) {
     HOST_MODE.store(on, Ordering::Relaxed);
 }
 
+/// 保存の直列化。トレイ UI スレッド・WebView2 スレッド・接続スレッドから
+/// 同時に呼ばれるため、ロック無しだと互いの一時ファイルを潰し、書きかけの
+/// JSON が置き換わり得る
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(super) fn save() -> std::io::Result<()> {
-    use std::io::Write;
+    let _serial = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = path()?;
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(serde_json::to_string_pretty(&serde_json::json!({"version":1,"audio_enabled":crate::audio::AUDIO_ENABLED.load(Ordering::Relaxed),"share_clip":knit_common::share::user_clip(),"share_files":knit_common::share::user_files(),"host_mode":HOST_MODE.load(Ordering::Relaxed),"unlock_sync":UNLOCK_SYNC.load(Ordering::Relaxed),"unlock_secret":unlock_secret_slot().clone(),"collision":knit_common::files::collision().label()}))?.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
-    }
-    if unsafe {
-        MoveFileExW(
-            wide(&tmp.to_string_lossy()).as_ptr(),
-            wide(&path.to_string_lossy()).as_ptr(),
-            1 | 8,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    // 値のスナップショットも同じロックの下で取る: ロックの外で読むと、
+    // 後から始まった保存が先の保存の値を混ぜて書く
+    let doc = serde_json::json!({
+        "version": 1,
+        "audio_enabled": crate::audio::AUDIO_ENABLED.load(Ordering::Relaxed),
+        "share_clip": knit_common::share::user_clip(),
+        "share_files": knit_common::share::user_files(),
+        "host_mode": HOST_MODE.load(Ordering::Relaxed),
+        "unlock_sync": UNLOCK_SYNC.load(Ordering::Relaxed),
+        "unlock_secret": unlock_secret_slot().clone(),
+        "collision": knit_common::files::collision().label(),
+    });
+    // 一時ファイル+fsync+rename のアトミック書き込みは共通の実装へ寄せる
+    knit_common::persist::write_atomic(&path, serde_json::to_string_pretty(&doc)?.as_bytes())
 }
 
 #[cfg(test)]
@@ -494,6 +507,38 @@ mod profile_round_trip_tests {
         assert!(HOST_MODE.load(Ordering::Relaxed));
         assert!(UNLOCK_SYNC.load(Ordering::Relaxed));
         assert_eq!(*unlock_secret_slot(), "QUJD");
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    /// 読めない設定ファイルは .corrupt へ退避してから既定値で起動する。
+    /// 元の位置に残したままだと、次の保存で上書きされて救出材料を失う
+    #[test]
+    fn an_unreadable_profile_file_is_quarantined() {
+        let _serial = PROFILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _snapshot = Snapshot::take();
+        let profile = temp_profile("quarantine");
+        *super::TEST_PROFILE_DIR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(profile.join("Knit"));
+        let dir = profile.join("Knit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = b"{\"audio_enabled\":";
+        std::fs::write(dir.join("preferences.json"), broken).unwrap();
+
+        // 壊れた部分は既定値のまま(現在の設定を勝手に変えない)
+        crate::audio::AUDIO_ENABLED.store(false, Ordering::Relaxed);
+        restore();
+
+        assert!(!crate::audio::AUDIO_ENABLED.load(Ordering::Relaxed));
+        assert!(
+            !dir.join("preferences.json").exists(),
+            "壊れたファイルは元の位置に残さない"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("preferences.json.corrupt")).unwrap(),
+            broken.to_vec(),
+            "元の内容は退避先から読み戻せる"
+        );
         let _ = std::fs::remove_dir_all(&profile);
     }
 }

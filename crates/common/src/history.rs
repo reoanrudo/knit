@@ -323,8 +323,23 @@ impl History {
     /// 復元する(全損の場合は空)。退避を先にするのは、最初の保存で上書きされて
     /// 救出材料ごと消えるのを防ぐため
     pub fn load_from(&mut self, path: &std::path::Path) {
-        let Ok(s) = std::fs::read_to_string(path) else {
-            return;
+        let s = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            // 無いのは正常(初回起動)。退避もしない
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                // 不正 UTF-8 など「読めないが存在する」実体。次の保存で上書き
+                // されて救出材料が消える前に .corrupt へ退避する
+                let backup = crate::persist::quarantine(path);
+                eprintln!(
+                    "[history] 履歴ファイルを読めません({e})。{}空で起動します",
+                    backup
+                        .as_ref()
+                        .map(|p| format!("{} へ退避しました。", p.display()))
+                        .unwrap_or_default()
+                );
+                return;
+            }
         };
         // 旧版が umask 既定(644)で作ったファイルを読めたら 600 へ是正する
         restrict(path);
@@ -1323,6 +1338,32 @@ mod tests {
         assert_eq!(loaded.last_id(), 2);
         loaded.push_text("4th", "Mac", 4);
         assert_eq!(loaded.last_id(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 不正 UTF-8 の履歴ファイル: 読めないまま放置すると最初の保存で上書きされ、
+    /// 救出材料(手で直せるバイト列)が消える。退避してから空で起動する
+    #[test]
+    fn unreadable_history_is_quarantined_and_starts_empty() {
+        let dir = std::env::temp_dir().join(format!("knit-history-utf8-{}", std::process::id()));
+        let path = dir.join("history.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        // JSON としては始まるが途中に不正な UTF-8 バイトが混じっている
+        let broken = b"{\"entries\":[\"\xff\xfe\"]}".to_vec();
+        std::fs::write(&path, &broken).unwrap();
+        let mut h = History::new(3);
+        h.load_from(&path);
+        assert!(h.entries().is_empty(), "空として起動する");
+        assert!(!path.exists(), "元の位置からは退避される");
+        assert_eq!(
+            std::fs::read(dir.join("history.json.corrupt")).unwrap(),
+            broken,
+            "元のバイト列が退避先に残る(救出材料)"
+        );
+        // 退避済みなので、次の保存は新しい実体を作れる
+        h.push_text("new", "Mac", 1);
+        h.save_to(&path);
+        assert!(path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

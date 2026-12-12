@@ -55,6 +55,44 @@ pub(crate) fn rtt_log_check(last: u64, rtt: u64, now: u64) -> (bool, u64) {
     (false, last)
 }
 
+/// 受信コピーのクリップボード書き込みに失敗したことの案内ラッチ。
+/// 失敗が続く間は 1 回だけ出し、次に成功したら戻す(別の失敗ではまた出す)
+static CLIP_WRITE_FAIL_NOTIFIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 相手から届いたコピーを書き込んだ結果の扱い(純関数。単体テストで守る)。
+///
+/// 書き込みに失敗したのに同期済みの印(LAST_SYNC_COUNT)を進めると、その
+/// コピーは以後の同期で「変更なし」とみなされて二度と再送されず、中身が
+/// 消えたまま成功として扱われる。失敗時は印を進めず、履歴には積み
+/// (履歴から貼り直せる)、案内は失敗が続く間 1 回だけ出す
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClipWritePlan {
+    /// LAST_SYNC_COUNT を今の changeCount へ進めるか
+    advance_sync: bool,
+    /// 利用者へ案内を出すか
+    notify: bool,
+    /// 案内済みラッチの次の値
+    notified: bool,
+}
+
+fn clip_write_plan(written: bool, already_notified: bool) -> ClipWritePlan {
+    if written {
+        // 成功したら同期済みの印を進め、次の失敗ではまた案内できるようにする
+        ClipWritePlan {
+            advance_sync: true,
+            notify: false,
+            notified: false,
+        }
+    } else {
+        ClipWritePlan {
+            advance_sync: false,
+            notify: !already_notified,
+            notified: true,
+        }
+    }
+}
+
 /// 認証済み接続の受信ループ(Return / Pong / Clip / Bye)。
 /// 戻り値は true=相手の Bye による正常終了、false=切断・読み取りエラー
 pub(crate) fn session_receive_loop(reader: &mut std::io::BufReader<secure::Reader>, my_id: &str, generation: u64) -> bool {
@@ -219,12 +257,37 @@ pub(crate) fn session_receive_loop(reader: &mut std::io::BufReader<secure::Reade
                                 } else {
                                     text
                                 };
-                                *LAST_RECV_CLIP.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(text.clone());
-                                with_pool(|| unsafe { mac_set_clipboard(&text) });
-                                LAST_SYNC_COUNT.store(clipboard_change_count(), Ordering::Relaxed);
+                                // 書き込みの成否を見てから「同期済み」を決める。
+                                // 失敗しても履歴には積む(履歴から貼り直せる)
+                                let written = with_pool(|| unsafe { mac_set_clipboard(&text) });
                                 history_push(&text, &history_device_for_peer(my_id));
-                                eprintln!("[clip] win->mac {} bytes", text.len());
+                                let plan = clip_write_plan(
+                                    written,
+                                    CLIP_WRITE_FAIL_NOTIFIED.load(Ordering::Relaxed),
+                                );
+                                CLIP_WRITE_FAIL_NOTIFIED.store(plan.notified, Ordering::Relaxed);
+                                if plan.advance_sync {
+                                    // エコー抑制: この本文は相手から来た物なので、
+                                    // ローカルのコピーとして履歴へ二重に積まない
+                                    *LAST_RECV_CLIP.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(text.clone());
+                                    LAST_SYNC_COUNT
+                                        .store(clipboard_change_count(), Ordering::Relaxed);
+                                    eprintln!("[clip] win->mac {} bytes", text.len());
+                                } else {
+                                    // 本文は出さない(ログ・通知へコピーの中身を残さない)
+                                    eprintln!(
+                                        "[clip] win->mac のクリップボード書き込みに失敗({} bytes)",
+                                        text.len()
+                                    );
+                                    if plan.notify {
+                                        crate::notify_as(
+                                            crate::Notice::Clipboard,
+                                            "Knit",
+                                            "コピーを Mac のクリップボードに反映できませんでした(クリップボードが他アプリで使用中)。もう一度コピーするか、履歴から貼り付けてください",
+                                        );
+                                    }
+                                }
                             }
                         }
                         Msg::Pong { ts } => {
@@ -763,13 +826,38 @@ pub(crate) fn server_thread(
     }
 }
 
-/// 接続モードの 1 セッション分(ハンドシェイク+本体)。Result はリトライ理由。
-/// 確立後の切断は Err で返す: 確立したのにすぐ切れる相手への高頻度再試行を
-/// 抑えるため、呼び出し側のバックオフはリセットしない(Windows 側と同じ条件)
-pub(crate) fn client_attempt(s: TcpStream, token: &str, screen_w: f64, screen_h: f64) -> Result<(), String> {
+/// hello_ok で受け取った相手の情報(検証済み)。この候補を採用すると決まる
+/// までグローバル状態へは書かない(却下した相手の画面サイズ・名前を残さない)
+struct PeerHello {
+    ver: u32,
+    w: i32,
+    h: i32,
+    name: String,
+    /// モニター構成の要約(ログ用)
+    monitors: String,
+}
+
+/// ハンドシェイク(Noise + hello/hello_ok)まで済んだ候補。ここでの失敗は
+/// 「この候補は相手ではない」という却下であり、呼び出し側は同じ周回の
+/// 次の候補へ進む。本体セッションは client_session が受け持つ
+struct ClientHandshake {
+    reader: std::io::BufReader<secure::Reader>,
+    writer: secure::Writer,
+    peer: PeerHello,
+}
+
+/// クライアント役のハンドシェイク段階。成功したら「この候補で本体セッションを
+/// 始めてよい」、Err は「この候補は却下」(トークン不一致・別の相手・旧版など)。
+/// 無認証の LAN 発見でなりすましが先に返っても、却下して次の候補を試せるよう
+/// 本体セッションと分けている
+fn client_handshake(
+    s: TcpStream,
+    token: &str,
+    screen_w: f64,
+    screen_h: f64,
+) -> Result<ClientHandshake, String> {
     use std::io::{BufRead, Read, Write};
     s.set_read_timeout(Some(Duration::from_secs(12))).ok();
-    eprintln!("[conn] connected");
     s.set_nodelay(true).ok();
     s.set_write_timeout(Some(Duration::from_secs(5))).ok();
     let (r, mut hw) = secure::connect(s, token, b"knit-main")
@@ -797,7 +885,7 @@ pub(crate) fn client_attempt(s: TcpStream, token: &str, screen_w: f64, screen_h:
     if line.len() as u64 > MAX_LINE {
         return Err("hello_ok too large".into());
     }
-    match decode(&line) {
+    let peer = match decode(&line) {
         Some(Msg::HelloOk {
             w: mw,
             h: mh,
@@ -806,25 +894,50 @@ pub(crate) fn client_attempt(s: TcpStream, token: &str, screen_w: f64, screen_h:
             monitors,
             ..
         }) if (1..=32768).contains(&mw) && (1..=32768).contains(&mh) && compatible(ver) => {
-            PEER_VERSION.store(ver, Ordering::Relaxed);
-            *WIN_SCREEN.lock().unwrap_or_else(|e| e.into_inner()) = (mw as f64, mh as f64);
-            *PEER_NAME.lock().unwrap_or_else(|e| e.into_inner()) = {
-                let n = safe_peer_name(name.trim());
-                if n.is_empty() {
-                    "端末".into()
-                } else {
-                    n
-                }
-            };
-            eprintln!(
-                "[info] win screen {mw}x{mh} モニター: {}",
-                knit_common::proto::Monitor::summary(&knit_common::proto::sanitize_monitors(
-                    &monitors
-                ))
-            );
+            PeerHello {
+                ver,
+                w: mw,
+                h: mh,
+                name: {
+                    let n = safe_peer_name(name.trim());
+                    if n.is_empty() {
+                        "端末".into()
+                    } else {
+                        n
+                    }
+                },
+                monitors: knit_common::proto::Monitor::summary(
+                    &knit_common::proto::sanitize_monitors(&monitors),
+                ),
+            }
         }
         _ => return Err("invalid hello_ok".into()),
-    }
+    };
+    Ok(ClientHandshake {
+        reader,
+        writer: hw,
+        peer,
+    })
+}
+
+/// ハンドシェイクまで通った候補で本体セッションを始める。相手の情報を状態へ
+/// 記録し、受信ループが終わるまで戻らない。確立後の切断は Err で返す:
+/// 確立したのにすぐ切れる相手への高頻度再試行を抑えるため、呼び出し側の
+/// バックオフはリセットしない(Windows 側と同じ条件)
+fn client_session(handshake: ClientHandshake) -> Result<(), String> {
+    let ClientHandshake {
+        mut reader,
+        writer: hw,
+        peer,
+    } = handshake;
+    // 採用が決まってから記録する(却下した候補の情報を残さない)
+    PEER_VERSION.store(peer.ver, Ordering::Relaxed);
+    *WIN_SCREEN.lock().unwrap_or_else(|e| e.into_inner()) = (peer.w as f64, peer.h as f64);
+    *PEER_NAME.lock().unwrap_or_else(|e| e.into_inner()) = peer.name;
+    eprintln!(
+        "[info] win screen {}x{} モニター: {}",
+        peer.w, peer.h, peer.monitors
+    );
     LAST_PONG_MS.store(now_ms(), Ordering::Relaxed);
     {
         let mut guard = STREAM_SLOT
@@ -854,6 +967,42 @@ pub(crate) fn client_attempt(s: TcpStream, token: &str, screen_w: f64, screen_h:
     // ここに来た=確立後に切れた(確立前の失敗はすべて上で return している)。
     // Err として返し、呼び出し側のバックオフを進ませたままにする
     Err("connection lost after established".into())
+}
+
+/// セッションを 1 本も始められなかった周回の理由(純関数。単体テストで守る)。
+/// 却下(=TCP は繋がったがハンドシェイクで弾かれた)が 1 件でもあれば
+/// 「相手が違う」、無ければ「どこにも繋がらない」。原因切り分けのログを分ける
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoSession {
+    /// ハンドシェイクまで通らない候補しか無かった(トークン不一致・別の相手)
+    Rejected,
+    /// TCP の時点で繋がらなかった
+    Unreachable,
+}
+
+fn no_session_reason(rejected: usize) -> NoSession {
+    if rejected > 0 {
+        NoSession::Rejected
+    } else {
+        NoSession::Unreachable
+    }
+}
+
+/// 周回の残り候補を決める純関数。この周回で却下した相手(同じ IP)と重複を
+/// 外し、元の順序を保つ。呼び出し側はここで残った候補だけをダイヤルする
+/// (却下された相手を同じ周回で何度も試さないための判定)
+fn candidate_queue(
+    addrs: &[std::net::SocketAddr],
+    rejected: &[std::net::IpAddr],
+) -> Vec<std::net::SocketAddr> {
+    let mut out: Vec<std::net::SocketAddr> = Vec::with_capacity(addrs.len());
+    for a in addrs {
+        if rejected.contains(&a.ip()) || out.contains(a) {
+            continue;
+        }
+        out.push(*a);
+    }
+    out
 }
 
 /// 接続モード(KNIT_ROLE=client): Windows(サーバ)へ接続し続ける。
@@ -903,7 +1052,11 @@ pub(crate) fn client_thread(
             }
         }
         let t0 = std::time::Instant::now();
-        let mut chosen: Option<(std::net::TcpStream, std::net::SocketAddr, String)> = None;
+        // この周回でハンドシェイクに失敗した(相手が違った)候補の IP。
+        // 同じ周回の残りから外し、無駄な再試行をしない。次の周回では戻す
+        // (相手が直る・なりすましが消える可能性を残す)
+        let mut rejected: Vec<std::net::IpAddr> = Vec::new();
+        let mut sessions = 0usize;
         for (addrs, tok) in [
             (authed, authed_token),
             (unknown, Some(token.clone())),
@@ -912,25 +1065,87 @@ pub(crate) fn client_thread(
             if addrs.is_empty() {
                 continue;
             }
-            if let Some((s, a)) =
+            // 先頭は LAN 発見込みの従来経路で拾う(発見した相手は既知候補に
+            // 無いため reachable_many では辿れない)。却下されたら残りの既知
+            // 候補をその場で同時にダイヤルし、同じ周回のうちに順へ試す
+            let mut queue: std::collections::VecDeque<(TcpStream, std::net::SocketAddr)> =
+                std::collections::VecDeque::new();
+            if let Some(first) =
                 knit_common::connect::connect_first(&addrs, port, &tok, Duration::from_secs(3))
             {
-                chosen = Some((s, a, tok));
+                queue.push_back(first);
+            }
+            let mut rest_dialed = false;
+            let mut attempted: Vec<std::net::SocketAddr> = Vec::new();
+            while sessions == 0 {
+                let Some((s, a)) = queue.pop_front() else {
+                    // 残りの候補は、先頭が実際に却下されたときだけ繋ぎに行く
+                    // (正常に繋がった周回で余分な TCP 接続を作らない)
+                    if rest_dialed || attempted.is_empty() {
+                        break;
+                    }
+                    rest_dialed = true;
+                    let rest: Vec<std::net::SocketAddr> = candidate_queue(&addrs, &rejected)
+                        .into_iter()
+                        .filter(|c| !attempted.contains(c))
+                        .collect();
+                    if rest.is_empty() {
+                        break;
+                    }
+                    queue.extend(knit_common::connect::reachable_many(
+                        &rest,
+                        Duration::from_secs(3),
+                        rest.len(),
+                    ));
+                    continue;
+                };
+                // 同じ候補を二度試さない。未使用のストリームは drop で閉じる
+                if attempted.contains(&a) || rejected.contains(&a.ip()) {
+                    continue;
+                }
+                attempted.push(a);
+                eprintln!("[conn] connected ({a}) in {}ms", t0.elapsed().as_millis());
+                match client_handshake(s, &tok, screen_w, screen_h) {
+                    Ok(handshake) => {
+                        // まだ試していない候補の接続は閉じる(相手側の accept
+                        // 直後のハンドシェイク待ちを残さない。Windows 側と同じ)
+                        queue.clear();
+                        // 採用が決まった候補だけを記録する(却下した相手の IP を
+                        // PEER_IP に残すと、大容量経路・音声が別の相手へ出る)
+                        *PEER_IP.lock().unwrap_or_else(|e| e.into_inner()) = Some(a.ip());
+                        match client_session(handshake) {
+                            Ok(()) => backoff.reset(),
+                            Err(e) => eprintln!("[conn] {e}"),
+                        }
+                        sessions += 1;
+                    }
+                    Err(e) => {
+                        // 「この候補は相手ではない」。同じ周回の次の候補へ進む
+                        // (無認証の LAN 発見でなりすましが先に選ばれても、
+                        //  正しい相手が残っていればその周回で繋がる)
+                        eprintln!("[conn] {a} を却下: {e}");
+                        rejected.push(a.ip());
+                    }
+                }
+            }
+            if sessions > 0 {
                 break;
             }
         }
-        match chosen {
-            Some((s, a, tok)) => {
-                eprintln!("[conn] connected ({a}) in {}ms", t0.elapsed().as_millis());
-                *PEER_IP.lock().unwrap_or_else(|e| e.into_inner()) = Some(a.ip());
-                match client_attempt(s, &tok, screen_w, screen_h) {
-                    Ok(()) => backoff.reset(),
-                    Err(e) => eprintln!("[conn] {e}"),
+        if sessions == 0 {
+            match no_session_reason(rejected.len()) {
+                NoSession::Rejected => eprintln!(
+                    "[conn] 候補 {} 件はすべて認証で拒否されました(トークン不一致か別の相手です)",
+                    rejected.len()
+                ),
+                // 既知候補が無く LAN 発見も空: 待っても無駄なので次の周回まで眠る
+                NoSession::Unreachable if known.is_empty() => {
+                    eprintln!("[conn] 接続先が見つかりません")
+                }
+                NoSession::Unreachable => {
+                    eprintln!("[conn] どの接続先にも繋がりません: {:?}", host)
                 }
             }
-            // 既知候補が無く LAN 発見も空: 待っても無駄なので次の周回まで眠る
-            None if known.is_empty() => eprintln!("[conn] 接続先が見つかりません"),
-            None => eprintln!("[conn] どの接続先にも繋がりません: {:?}", host),
         }
         let delay = backoff.next_delay();
         // 次の試行時刻を状態表示へ(未接続が続くときの「あと何秒」の見える化。
@@ -1099,5 +1314,80 @@ mod rtt_log_tests {
         // 9 分 59 秒ならまだ出さない(境界)
         let (log, _) = rtt_log_check(1_000, 95, 600_999);
         assert!(!log);
+    }
+}
+
+/// 受信コピーの書き込み結果の扱い: 失敗を「同期済み」にしない判定
+#[cfg(test)]
+mod clip_write_plan_tests {
+    use super::clip_write_plan;
+
+    #[test]
+    fn success_advances_sync_and_clears_the_notice_latch() {
+        let plan = clip_write_plan(true, false);
+        assert!(plan.advance_sync, "書き込みが通ったら同期済みの印を進める");
+        assert!(!plan.notify);
+        assert!(!plan.notified, "次の失敗ではまた案内できるようラッチを戻す");
+        // 直前の失敗でラッチが立っていても、成功で解除される
+        assert!(!clip_write_plan(true, true).notified);
+    }
+
+    #[test]
+    fn failure_keeps_sync_unsent_and_notifies_only_once() {
+        // 落ちていた条件: 書き込みに失敗しても LAST_SYNC_COUNT を進めていた。
+        // 進めるとそのコピーは再送されず、中身が消えたまま成功として扱われる
+        let first = clip_write_plan(false, false);
+        assert!(!first.advance_sync, "失敗時は同期済みの印を進めない");
+        assert!(first.notify, "最初の失敗は利用者へ案内する");
+        assert!(first.notified);
+        // 失敗が続く間は案内を繰り返さない(通知の洪水を防ぐ)
+        let again = clip_write_plan(false, first.notified);
+        assert!(!again.advance_sync);
+        assert!(!again.notify);
+        assert!(again.notified);
+    }
+}
+
+/// クライアント役の候補試行: ハンドシェイクで却下されたら同じ周回で次を試す
+#[cfg(test)]
+mod candidate_queue_tests {
+    use super::{candidate_queue, no_session_reason, NoSession};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn addr(last: u8) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, last)), 24900)
+    }
+
+    #[test]
+    fn rejected_peer_is_dropped_and_the_real_one_stays_in_the_same_round() {
+        // 無認証の LAN 発見でなりすまし(先頭)が選ばれても、却下した後に
+        // 本物が候補へ残る = 同じ周回のうちに次の候補を試せる
+        let spoof = addr(10);
+        let real = addr(20);
+        assert_eq!(
+            candidate_queue(&[spoof, real], &[spoof.ip()]),
+            vec![real],
+            "却下した相手だけを外し、残りは順序を保って試す"
+        );
+        // 本物まで却下されたら残りは空(その周回は諦めてバックオフする)
+        assert!(candidate_queue(&[spoof, real], &[spoof.ip(), real.ip()]).is_empty());
+    }
+
+    #[test]
+    fn same_ip_is_excluded_regardless_of_port_and_duplicates_collapse() {
+        // 同じ IP は同じ相手とみなす(ポート違いでも却下を引き継ぐ)
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 30));
+        let a = SocketAddr::new(ip, 24900);
+        let b = SocketAddr::new(ip, 24901);
+        assert!(candidate_queue(&[a, b], &[ip]).is_empty());
+        // 重複候補は 1 回だけ(同じ相手へ二重にダイヤルしない)
+        assert_eq!(candidate_queue(&[a, a, addr(31)], &[]), vec![a, addr(31)]);
+    }
+
+    #[test]
+    fn round_without_a_single_session_distinguishes_rejection_from_unreachable() {
+        assert_eq!(no_session_reason(0), NoSession::Unreachable);
+        assert_eq!(no_session_reason(1), NoSession::Rejected);
+        assert_eq!(no_session_reason(3), NoSession::Rejected);
     }
 }

@@ -21,6 +21,10 @@ const MAX_CHECK_CHARS: usize = 6000;
 pub const BLOCK_THRESHOLD: f64 = 0.8;
 /// 判定 1 回の時間上限。超えたら打ち切って現行動作(送る)へ戻る
 const DECIDE_TIMEOUT: Duration = Duration::from_millis(1_200);
+/// 応答の読み込み上限。ollaya の応答は数 KB で、read_to_end を上限なしで
+/// 使うと、壊れた相手・別プロセスがこのポートを掴んだ場合に無制限のメモリを
+/// 読まされる(タイムアウトまで解放されない)。超過分は捨てて判定を諦める
+const MAX_RESPONSE: u64 = 64 * 1024;
 
 pub fn enabled() -> bool {
     crate::envutil::get("KNIT_SMART_SECRET").as_deref() != Some("0")
@@ -57,7 +61,8 @@ pub fn decide_at(
     );
     s.write_all(req.as_bytes()).ok()?;
     let mut raw = Vec::new();
-    s.read_to_end(&mut raw).ok()?;
+    // 上限までしか読まない(超えた分は読まずに接続ごと閉じる)
+    s.take(MAX_RESPONSE).read_to_end(&mut raw).ok()?;
     let text = String::from_utf8_lossy(&raw);
     let (head, body) = text.split_once("\r\n\r\n")?;
     if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
@@ -209,6 +214,41 @@ mod tests {
         assert_eq!(
             looks_secret_with(addr, "x", Duration::from_millis(300)),
             None
+        );
+    }
+
+    /// 巨大な応答を返す相手でも読み込みは 64KiB で止まり、None へ戻る
+    /// (上限が無いと、応答を返し続ける相手にメモリを食い尽くされる)
+    #[test]
+    fn oversized_response_is_bounded_and_falls_back_to_none() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            // ヘッダの後に 8MiB のゴミを流し続ける。読む側が止めれば書き込みは
+            // 失敗するので、結果は無視する(サーバー側で panic しない)
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 8388608\r\n\r\n";
+            if s.write_all(head.as_bytes()).is_ok() {
+                let junk = vec![b'x'; 64 * 1024];
+                for _ in 0..128 {
+                    if s.write_all(&junk).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(
+            decide_at(addr, "laya", "x", &serde_json::json!({}), Duration::from_secs(5)),
+            None,
+            "上限内に JSON が無ければ判定しない"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "上限で打ち切って戻る: {:?}",
+            started.elapsed()
         );
     }
 

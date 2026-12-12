@@ -1,10 +1,12 @@
 use crate::dragdrop;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_KEYBOARD, KEYEVENTF_KEYUP, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, SendMessageW, SM_CXSCREEN, SM_CYSCREEN,
+    GetForegroundWindow, GetSystemMetrics, SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SM_CXSCREEN, SM_CYSCREEN,
 };
 
 const INPUT_MOUSE: u32 = 0;
@@ -36,22 +38,17 @@ pub(crate) fn ime_set_open_impl(open: bool, allow_toggle_fallback: bool) {
             // WM_IME_CONTROL(IMC_SETOPENSTATUS) を送る(方向指定が確実な定番手法)
             let ime_wnd = ImmGetDefaultIMEWnd(hwnd);
             if !ime_wnd.is_null() {
-                // 設定後に開閉状態を照会し、届いていなければ再送する。UIPI(昇格
-                // プロセスの前面窓)等では WM_IME_CONTROL が黙って無視され得るため、
-                // 「送った」だけでなく「反映された」まで確かめる
-                const IMC_GETOPENSTATUS: usize = 0x0005;
-                for _ in 0..3 {
-                    SendMessageW(ime_wnd, WM_IME_CONTROL, IMC_SETOPENSTATUS, open as isize);
-                    let actual =
-                        SendMessageW(ime_wnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0) != 0;
-                    if actual == open {
-                        println!("[ime] WM_IME_CONTROL open={open} -> 反映を確認");
-                        return;
-                    }
+                // SendMessageW(同期)は前面アプリの UI スレッドが固まると戻らず、
+                // 単一の受信スレッドごと止まる(約9秒後の読み込みタイムアウトで
+                // 切断される)。タイムアウト付きで送り、応答しない相手は諦める。
+                // 設定後の照会と再確認の規則は ime_should_retry に切り出してある
+                if sync_ime_open(ime_wnd, open) {
+                    println!("[ime] WM_IME_CONTROL open={open} -> 反映を確認");
+                } else {
+                    println!(
+                        "[ime] WM_IME_CONTROL open={open} -> 反映を確認できません(前面窓の権限・応答なし等)"
+                    );
                 }
-                println!(
-                    "[ime] WM_IME_CONTROL open={open} -> 反映を確認できません(前面窓の権限等)。3回送信済み"
-                );
                 return;
             }
             println!(
@@ -86,6 +83,73 @@ pub(crate) fn ime_set_open(open: bool) {
     ime_set_open_impl(open, true);
 }
 
+/// IME 同期 1 回で受信ループを塞ぐ上限。SET/GET をそれぞれ最長 50ms で送り、
+/// 合計がこれを超えないよう残り時間を渡す(ハングした窓には SMTO_ABORTIFHUNG が
+/// 即座に失敗を返すため、実際の待ちはこれより短いことが多い)
+const IME_SYNC_BUDGET: Duration = Duration::from_millis(100);
+/// IME 制御 1 メッセージあたりのタイムアウト
+const IME_SEND_TIMEOUT_MS: u32 = 50;
+const IMC_GETOPENSTATUS: usize = 0x0005;
+
+/// 残り予算から 1 メッセージ分のタイムアウトを決める。0 なら送らない
+fn ime_send_timeout_ms(remaining: Duration) -> Option<u32> {
+    let ms = remaining.as_millis().min(IME_SEND_TIMEOUT_MS as u128) as u32;
+    (ms > 0).then_some(ms)
+}
+
+/// SET が届いたか・GET が一致したか・既に再確認したかから、もう一度だけ
+/// 確かめるかを決める。SET 自体が届かない場合は何度送っても結果が同じなので
+/// 即座に諦め、反映だけされていない場合に 1 回だけ再送する(旧実装の 3 回
+/// 再送は、応答しない前面窓で受信ループを長く止める原因だった)
+fn ime_should_retry(set_delivered: bool, get_matches: bool, retried: bool) -> bool {
+    set_delivered && !get_matches && !retried
+}
+
+/// WM_IME_CONTROL をタイムアウト付きで送る。0(タイムアウト・UIPI 拒否)は
+/// 「届かなかった」として扱う
+unsafe fn send_ime_control(
+    ime_wnd: *mut core::ffi::c_void,
+    cmd: usize,
+    arg: isize,
+    timeout_ms: u32,
+) -> Option<isize> {
+    let mut result: usize = 0;
+    let ok = SendMessageTimeoutW(
+        ime_wnd,
+        WM_IME_CONTROL,
+        cmd,
+        arg,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+        timeout_ms,
+        &mut result,
+    );
+    (ok != 0).then_some(result as isize)
+}
+
+/// SET → GET を最大 2 往復で行い、開閉状態が open に一致したら true。
+/// 予算(IME_SYNC_BUDGET)を使い切ったら、再確認せずに false を返す
+unsafe fn sync_ime_open(ime_wnd: *mut core::ffi::c_void, open: bool) -> bool {
+    let deadline = Instant::now() + IME_SYNC_BUDGET;
+    let mut retried = false;
+    loop {
+        let Some(t) = ime_send_timeout_ms(deadline.saturating_duration_since(Instant::now())) else {
+            return false;
+        };
+        if send_ime_control(ime_wnd, IMC_SETOPENSTATUS, open as isize, t).is_none() {
+            return false;
+        }
+        // GET 自身が時間切れなら「反映を確認できなかった」として扱う
+        let actual = ime_send_timeout_ms(deadline.saturating_duration_since(Instant::now()))
+            .and_then(|t| send_ime_control(ime_wnd, IMC_GETOPENSTATUS, 0, t))
+            .map(|v| v != 0);
+        let matches = actual == Some(open);
+        if !ime_should_retry(true, matches, retried) {
+            return matches;
+        }
+        retried = true;
+    }
+}
+
 /// cmd+Tab → Alt+Tab 変換中(Alt を保持し、cmd 離下で確定する)
 pub(crate) static ALT_TAB_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -103,9 +167,57 @@ static XBTN_W: [std::sync::atomic::AtomicBool; 2] = [
     std::sync::atomic::AtomicBool::new(false),
 ];
 
+/// いま押している通常キー((vk, 拡張))の集合。更新と全取り出しの規則だけを
+/// 持つ純粋な型に切り出し、Win32 に触れずに単体テストできるようにする
+#[derive(Default)]
+struct PressedKeys(Vec<(u16, bool)>);
+impl PressedKeys {
+    /// down なら記録、up なら同じ (vk, 拡張) を取り除く
+    fn set(&mut self, vk: u16, extended: bool, down: bool) {
+        self.0.retain(|&(v, e)| !(v == vk && e == extended));
+        if down {
+            self.0.push((vk, extended));
+        }
+    }
+    /// 全解放用に取り出して空にする
+    fn take_all(&mut self) -> Vec<(u16, bool)> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+/// 押しているキーの共有スナップショット。セッションの受信スレッドだけが
+/// 更新し、トレイ経路(release_all_input)もこれを読んで up を注入する。
+/// ModState の中だけに持つと、終了・再起動の経路から届かず押しっぱなしが残る。
+/// ロックはキーイベントごとに取るが、競合するのは終了・再起動の瞬間だけ
+static PRESSED_KEYS: std::sync::Mutex<PressedKeys> =
+    std::sync::Mutex::new(PressedKeys(Vec::new()));
+
+/// キーの押下状態をスナップショットへ反映する(セッション受信スレッド専用)
+fn note_pressed_key(vk: u16, extended: bool, down: bool) {
+    PRESSED_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set(vk, extended, down);
+}
+
+/// スナップショットのキーをすべて離し、空にする。セッションの離脱時と
+/// トレイ経路の終了・再起動の両方から呼べる
+fn release_pressed_keys() {
+    let keys = PRESSED_KEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_all();
+    for (vk, ext) in keys {
+        inject_key_ex(vk, true, ext);
+    }
+}
+
 /// 終了・再起動前の後片付け: 押下中の入力を離す。セッションの ModState は
-/// トレイ経路の終了から届かないため、追跡済み static と主要修飾キーで代用する
+/// トレイ経路の終了から届かないため、共有スナップショット(通常キー)と
+/// 追跡済み static(マウス)・主要修飾キーで代用する
 pub(crate) fn release_all_input() {
+    // 文字・矢印・F キーなど通常キーは共有スナップショットから離す
+    release_pressed_keys();
     for b in 0u8..=2 {
         if BTN_W[b as usize].swap(false, Ordering::Relaxed) {
             inject_mouse_btn(b, false);
@@ -550,10 +662,6 @@ pub(crate) struct ModState {
     win: bool,
     shift: bool,
     rcmd: bool,
-    /// 注入して押下中のキー((vk, 拡張))。離脱・切断時に全部 up を注入する
-    /// (修飾だけ解放していた旧実装では、切替の瞬間に押していた矢印キー等が
-    /// Windows 側で押下扱いのまま残った)
-    pressed: Vec<(u16, bool)>,
 }
 impl ModState {
     pub(crate) fn new() -> Self {
@@ -563,22 +671,16 @@ impl ModState {
             win: false,
             shift: false,
             rcmd: false,
-            pressed: Vec::new(),
         }
     }
-    /// 通常キーの注入(押下状態を追跡する)
+    /// 通常キーの注入(押下状態を共有スナップショットへ記録する)
     pub(crate) fn key(&mut self, vk: u16, down: bool, extended: bool) -> bool {
-        self.pressed.retain(|&(v, e)| !(v == vk && e == extended));
-        if down {
-            self.pressed.push((vk, extended));
-        }
+        note_pressed_key(vk, extended, down);
         inject_key_ex(vk, !down, extended)
     }
     /// 離脱時の後片付け: 押下中の通常キー・修飾・マウスボタン・Alt+Tab を全て離す
     pub(crate) fn release_everything(&mut self) {
-        for (vk, ext) in std::mem::take(&mut self.pressed) {
-            inject_key_ex(vk, true, ext);
-        }
+        release_pressed_keys();
         self.release_all();
         for b in 0u8..=2 {
             if BTN_W[b as usize].swap(false, Ordering::Relaxed) {
@@ -799,3 +901,61 @@ mod input_buf_tests {
         assert_eq!(buf.extra, 0);
     }
 }
+
+#[cfg(test)]
+mod ime_sync_tests {
+    use super::ime_should_retry;
+
+    /// SET 自体が届かない(タイムアウト・UIPI 拒否)場合は再送しない。
+    /// 何度送っても同じで、受信ループを塞ぐだけになる
+    #[test]
+    fn set_not_delivered_is_not_retried() {
+        assert!(!ime_should_retry(false, false, false));
+        assert!(!ime_should_retry(false, true, false));
+    }
+
+    /// 反映まで確認できたら、まだ再確認していなくても終わる
+    #[test]
+    fn reflected_result_stops_without_retry() {
+        assert!(!ime_should_retry(true, true, false));
+        assert!(!ime_should_retry(true, true, true));
+    }
+
+    /// 届いたが反映されていない場合だけ 1 回再確認し、2 回目以降は諦める
+    /// (旧実装の 3 回再送をやめた境界を固定する)
+    #[test]
+    fn delivered_but_not_reflected_retries_exactly_once() {
+        assert!(ime_should_retry(true, false, false));
+        assert!(!ime_should_retry(true, false, true));
+    }
+}
+
+#[cfg(test)]
+mod pressed_keys_tests {
+    use super::PressedKeys;
+
+    /// 同じキーの down を重複させず、up で消え、全取り出しで空になること。
+    /// release_all_input はこの取り出し結果だけを up するため、ここが崩れると
+    /// 終了時に押しっぱなしが残る(または押していないキーを離す)
+    #[test]
+    fn tracks_pressed_keys_and_clears_after_release() {
+        let mut keys = PressedKeys::default();
+        keys.set(0x41, false, true);
+        keys.set(0x41, false, true); // オートリピートの down は重複させない
+        keys.set(0x25, true, true);
+        assert_eq!(keys.take_all(), vec![(0x41, false), (0x25, true)]);
+        assert!(keys.take_all().is_empty(), "全取り出しの後は空");
+    }
+
+    /// 同じ VK でも拡張フラグが違えば別のキー(テンキー Enter と通常 Enter)。
+    /// 片方の up でもう片方の記録を消さない
+    #[test]
+    fn extended_and_plain_keys_with_same_vk_are_distinct() {
+        let mut keys = PressedKeys::default();
+        keys.set(0x0D, true, true);
+        keys.set(0x0D, false, true);
+        keys.set(0x0D, true, false);
+        assert_eq!(keys.take_all(), vec![(0x0D, false)]);
+    }
+}
+
