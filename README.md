@@ -12,7 +12,7 @@ Macの画面の端までカーソルを動かすと、そのままWindowsの画�
 もう1台でも貼り付けられ、Windowsの音はMacから出ます。PC間の通信はすべて暗号化され、家やオフィスのネットワークの外へは出ません
 (例外はアプリの更新確認だけで、GitHub Releases へ接続します。設定で止めることもできます)。
 
-> **Status: early preview (v0.26.0).** Unsigned builds; some setups are not yet verified.
+> **Status: early preview (v0.27.0).** Unsigned builds; some setups are not yet verified.
 > 開発中のプレビュー版です。署名なしの配布で、未検証の環境があります。
 > 不具合の報告を歓迎します: [Issues](https://github.com/reoanrudo/knit/issues)
 
@@ -108,6 +108,7 @@ Barrier・Synergy・Input Leap のスリープ復帰・切断系の不満は Red
 - **両方の PC を同じ版の Knit へ。** 片側だけ入れ替えても接続できません(プロトコルが非互換です)。
   もう1台の zip は [Releases](https://github.com/reoanrudo/knit/releases) から
   (Mac 用 `Knit-<版>.zip` / Windows 用 `Knit-win-<版>.zip`)。アプリ内の
-  「アップデートを確認」は今後の版で有効になるため、それまでの更新は手動です
+  「アップデートを確認」は v0.27.0 以降で使えます。v0.26.0 からの最初の更新だけは
+  手動で zip を入れ替えてください(更新の署名鍵が v0.26.0 の配布物には入っていないため)
 - **設定とクリップボード履歴は初回起動時に自動で引き継がれます**(旧データも残ります)。
   やり直しになるのは「端末の登録」と Mac のアクセシビリティ許可だけです
