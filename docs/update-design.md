@@ -126,6 +126,28 @@ cargo run -p knit-common --bin knit-sign -- keygen ~/knit-update.key   # 公開�
 2. 秘密鍵(`~/knit-update.key` の中身)を GitHub の Secret `KNIT_UPDATE_SIGNING_KEY` へ登録し、原本は安全な場所に保管する
 3. 公開鍵入りの版を配り、その次のタグから `update.json` が付く
 
+### リリース時の署名(秘密鍵を CI に置かない場合)
+
+`KNIT_UPDATE_SIGNING_KEY` を GitHub の Secret に登録していない間、release.yml は zip だけを
+公開して `update.json` を作らない(ジョブの概要にその旨が出る)。公開後に手元で署名して
+Release へ添付する。ハッシュは**公開された zip そのもの**に対して計算する(手元のビルドではない)。
+
+```bash
+D=/tmp/knit-rel-<版>; mkdir -p $D
+gh release download v<版> -D $D -p '*.zip'
+BASE=https://github.com/reoanrudo/knit/releases/download/v<版>
+cargo run -q --locked -p knit-common --bin knit-sign -- manifest <版> stable \
+  "macos-arm64=$D/Knit-<版>.zip=$BASE/Knit-<版>.zip" \
+  "windows-x64=$D/Knit-win-<版>.zip=$BASE/Knit-win-<版>.zip" > $D/update.json
+cargo run -q --locked -p knit-common --bin knit-sign -- sign <秘密鍵ファイル> $D/update.json > $D/update.json.sig
+gh release upload v<版> $D/update.json $D/update.json.sig
+```
+
+- `releases/latest/download/update.json` が指すのは「Latest」の Release なので、下書きや
+  プレリリースでは更新は届かない
+- 添付したら、アプリが使う URL から取得し直して署名・サイズ・ハッシュを確かめる
+- v0.27.0(2026-12-12)はこの手順で署名した
+
 ## 既知の制限
 
 - 署名済みの古い更新情報を再配信されると、現在版より新しい中間版へ誘導され得る(有効期限・最低版は未導入)
