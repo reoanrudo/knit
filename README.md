@@ -12,7 +12,7 @@ Macの画面の端までカーソルを動かすと、そのままWindowsの画�
 もう1台でも貼り付けられ、Windowsの音はMacから出ます。PC間の通信はすべて暗号化され、家やオフィスのネットワークの外へは出ません
 (例外はアプリの更新確認だけで、GitHub Releases へ接続します。設定で止めることもできます)。
 
-> **Status: early preview (v0.27.0).** Unsigned builds; some setups are not yet verified.
+> **Status: early preview (v0.27.1).** Unsigned builds; some setups are not yet verified.
 > 開発中のプレビュー版です。署名なしの配布で、未検証の環境があります。
 > 不具合の報告を歓迎します: [Issues](https://github.com/reoanrudo/knit/issues)
 

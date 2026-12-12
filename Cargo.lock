@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "knit-mac"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "knit-common",
  "png",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "knit-win"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "knit-common",
  "serde_json",
