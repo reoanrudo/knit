@@ -345,7 +345,7 @@ pub fn check_release_manifest(
     Ok(())
 }
 
-/// 展開先(`extracted`)にある配布物のフォルダを特定して検査し、更新対象外のファイルを除く。
+/// 展開先(`extracted`)にある配布物のフォルダを特定して検査し、更新対象外のファイルを拒否する。
 /// `release-manifest.json` の版・プラットフォームが署名済み更新情報の宣言と一致することを確認する
 /// (署名済みのハッシュで内容は保証済みだが、取り違えた成果物の適用を二重に防ぐ)。
 /// `keep` の先頭のファイル(実行ファイル)が無ければ拒否する。返り値は配布物のフォルダ。
@@ -371,10 +371,11 @@ pub fn prepare_package(
             return bad("更新ファイルの構成が不正です");
         }
         if !keep.contains(&name.as_str()) {
-            // 新版が KEEP 未登録の新規ファイル(DLL 等)を同梱すると、ここで消されて
-            // 新版が起動失敗する。事故の発見可能化のため削除対象を残す
-            eprintln!("[update] KEEP 未登録のため削除: {name}");
-            fs::remove_file(e.path()).map_err(|_| "更新ファイルを整理できません".to_string())?;
+            // 未知のファイルは**消さずに失敗として返す**。以前は削除していたため、
+            // 配布物に新しい必須ファイル(DLL 等)が増えた版で、そのファイルが
+            // 黙って消されて更新後のアプリが壊れた(2026-12-12 の実機で発生)。
+            // 拒否すれば古い版のまま安全に止まる
+            return bad(&format!("更新ファイルに想定外の項目があります: {name}"));
         }
     }
     Ok(pkg.clone())
@@ -868,8 +869,10 @@ mod tests {
         }
     }
 
+    /// 未知のファイルは削除せず拒否する(配布物に新しい必須ファイルが増えた版で、
+    /// 黙って消して更新後のアプリを壊さないため)。2026-12-12 の実機事故の回帰テスト
     #[test]
-    fn prepare_package_checks_version_platform_and_prunes_extras() {
+    fn prepare_package_rejects_unknown_files_instead_of_deleting_them() {
         let root = std::env::temp_dir().join(format!("knit-prep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let pkg = root.join("Knit-win-0.27.0");
@@ -884,19 +887,27 @@ mod tests {
         let keep = ["knit-win.exe", "release-manifest.json"];
         assert!(prepare_package(&root, "0.28.0", "windows-x64", &keep).is_err());
         assert!(prepare_package(&root, "0.27.0", "macos-arm64", &keep).is_err());
-        let got = prepare_package(&root, "0.27.0", "windows-x64", &keep).unwrap();
+        // install.bat は keep に無い = 想定外。**消さずに拒否**する
+        assert!(prepare_package(&root, "0.27.0", "windows-x64", &keep).is_err());
+        assert!(
+            pkg.join("install.bat").exists(),
+            "未知のファイルを消してはいけない"
+        );
+        // keep に載っていれば通る
+        let keep_all = ["knit-win.exe", "release-manifest.json", "install.bat"];
+        let got = prepare_package(&root, "0.27.0", "windows-x64", &keep_all).unwrap();
         assert_eq!(got, pkg);
-        assert!(!pkg.join("install.bat").exists());
+        assert!(pkg.join("install.bat").exists());
         assert!(pkg.join("knit-win.exe").exists());
         // 実行ファイルが無い/フォルダが2つ/直下にファイルがある構成は拒否
         std::fs::remove_file(pkg.join("knit-win.exe")).unwrap();
-        assert!(prepare_package(&root, "0.27.0", "windows-x64", &keep).is_err());
+        assert!(prepare_package(&root, "0.27.0", "windows-x64", &keep_all).is_err());
         std::fs::write(pkg.join("knit-win.exe"), "x").unwrap();
         std::fs::create_dir(root.join("other")).unwrap();
-        assert!(prepare_package(&root, "0.27.0", "windows-x64", &keep).is_err());
+        assert!(prepare_package(&root, "0.27.0", "windows-x64", &keep_all).is_err());
         std::fs::remove_dir(root.join("other")).unwrap();
         std::fs::write(root.join("stray.txt"), "x").unwrap();
-        assert!(prepare_package(&root, "0.27.0", "windows-x64", &keep).is_err());
+        assert!(prepare_package(&root, "0.27.0", "windows-x64", &keep_all).is_err());
         std::fs::remove_dir_all(&root).ok();
     }
 }

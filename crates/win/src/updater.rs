@@ -15,8 +15,28 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(120);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 /// 入れ替え後、新版がこの間生き続ければ成功とみなす
 const HEALTH: Duration = Duration::from_secs(10);
-/// 更新対象のファイル(利用者の設定・ログは対象外)。先頭が実行ファイル
-const KEEP: [&str; 4] = ["knit-win.exe", "run_knit.bat", "run_knit.vbs", "release-manifest.json"];
+/// 更新対象のファイル(利用者の設定・ログは対象外)。先頭が実行ファイル。
+/// **配布 zip に入っているファイルをすべて列挙する**: 以前は実行ファイルと起動資材の
+/// 4 つだけを載せていたため、更新のたびに WebView2Loader.dll(設定画面に必須)・
+/// app.ico・install.bat・uninstall.bat・README・LICENSE・第三者の表示が
+/// 「KEEP 未登録」として削除されていた(2026-12-12 の実機で発生)
+const KEEP: [&str; 11] = [
+    "knit-win.exe",
+    "run_knit.bat",
+    "run_knit.vbs",
+    "release-manifest.json",
+    "WebView2Loader.dll",
+    "app.ico",
+    "install.bat",
+    "uninstall.bat",
+    "README-win.txt",
+    "LICENSE.txt",
+    "THIRD_PARTY_NOTICES.txt",
+];
+/// 入れ替えの途中経過を残すファイル(新版の起動確認までを追えるようにする)
+const HELPER_LOG: &str = "update-helper.log";
+/// 入れ替えを諦めるまでの時間。超えたら元の版のまま起動できる状態へ戻す
+const HELPER_TIMEOUT: Duration = Duration::from_secs(150);
 const LOCK_FILE: &str = "update.lock";
 const RESULT_FILE: &str = "update-result.txt";
 /// 更新の入れ替え中は、毎分の自動復帰タスクが旧版を起こさないよう起動を見送る
@@ -163,18 +183,51 @@ fn install(a: &Available) -> Result<(), String> {
         let helper = std::env::temp_dir().join(format!("knit-update-{}.exe", std::process::id()));
         std::fs::copy(pkg.join("knit-win.exe"), &helper)
             .map_err(|_| "更新の準備に失敗しました".to_string())?;
-        Command::new(&helper)
-            .arg("--apply-update")
+        // ヘルパーの標準出力も残す: 詰まったときに何もしていたか分からず、
+        // 9 分止まったまま原因を追えなかった(2026-12-12 の実機)。
+        // 前回の記録が残っていると「動き出した」の判定を誤るため作り直す
+        let _ = std::fs::remove_file(target.join(HELPER_LOG));
+        let helper_out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(target.join(HELPER_LOG))
+            .ok();
+        let mut cmd = Command::new(&helper);
+        cmd.arg("--apply-update")
             .arg(std::process::id().to_string())
             .arg(&pkg)
             .arg(&target)
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(|_| "更新の適用を開始できません".to_string())
+            .stdin(Stdio::null());
+        match helper_out {
+            Some(f) => {
+                let err = f.try_clone().ok();
+                cmd.stdout(f);
+                match err {
+                    Some(e) => {
+                        cmd.stderr(e);
+                    }
+                    None => {
+                        cmd.stderr(Stdio::null());
+                    }
+                }
+            }
+            None => {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        }
+        cmd.spawn()
+            .map_err(|_| "更新の適用を開始できません".to_string())?;
+        // ヘルパーが動き出したことを確かめてから本体を終了する。起動できていないのに
+        // 本体だけ終わると、何も動かない時間ができる(自動復帰は 1 分毎)
+        for _ in 0..50 {
+            if helper_started(&target) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(target.join(LOCK_FILE));
+        Err("更新の準備ができませんでした。もう一度お試しください".to_string())
     })();
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&stage);
@@ -272,6 +325,53 @@ pub fn report_last_result() {
     }
 }
 
+/// 入れ替えの途中経過を残す。新版の複製は stdout が捨てられるため、詰まったときに
+/// 何をしていたか分からない(2026-12-12 の実機で、ヘルパーが 9 分止まったまま
+/// 何も残らず、原因を追えなかった)
+fn helper_log(target: &Path, msg: &str) {
+    use std::io::Write;
+    let path = target.join(HELPER_LOG);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{} {msg}", knit_common::clipclock::wall_ms());
+    }
+}
+
+/// ヘルパーが動き出したか(途中経過のログに start が書かれたか)
+fn helper_started(target: &Path) -> bool {
+    std::fs::read_to_string(target.join(HELPER_LOG))
+        .map(|s| s.contains("start pid="))
+        .unwrap_or(false)
+}
+
+/// 入れ替えが終わったか(見張り役が時間切れを判定するため)
+static APPLY_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 入れ替えが終わらないまま「アプリが動いていない」状態を残さないための保険。
+/// HELPER_TIMEOUT を超えたら結果を書き、ロックを外して終了する。実行ファイルは
+/// 最後に置き換えるので、途中で止まっても旧版はそのまま起動できる(毎分の自動復帰が
+/// 拾い直す)
+fn spawn_watchdog(target: &Path) {
+    use std::sync::atomic::Ordering;
+    let target = target.to_path_buf();
+    std::thread::spawn(move || {
+        std::thread::sleep(HELPER_TIMEOUT);
+        if APPLY_DONE.load(Ordering::SeqCst) {
+            return;
+        }
+        helper_log(&target, "watchdog: 時間切れ。入れ替えを中止します");
+        let _ = std::fs::write(
+            target.join(RESULT_FILE),
+            "更新が時間内に終わりませんでした。元の版のまま起動し直します",
+        );
+        let _ = std::fs::remove_file(target.join(LOCK_FILE));
+        std::process::exit(3);
+    });
+}
+
 fn wait_for_exit(pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
@@ -296,7 +396,10 @@ pub fn run_apply(args: &[String]) -> i32 {
     let stage = pkg.ancestors().nth(2).map(Path::to_path_buf);
     let lock = target.join(LOCK_FILE);
     let _ = std::fs::write(&lock, b"updating");
+    helper_log(&target, &format!("start pid={pid} pkg={}", pkg.display()));
+    spawn_watchdog(&target);
     wait_for_exit(pid);
+    helper_log(&target, "旧プロセスの終了を確認");
     let exe = target.join("knit-win.exe");
     let log = target.join("knit-win.log");
     let result_path = target.join(RESULT_FILE);
@@ -325,8 +428,14 @@ pub fn run_apply(args: &[String]) -> i32 {
         SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
     };
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+    helper_log(&target, "入れ替えを開始");
     let result = update::swap_and_start(&pkg, &target, &start, HEALTH);
+    match &result {
+        Ok(()) => helper_log(&target, "入れ替え完了(新版が起動確認を通過)"),
+        Err(e) => helper_log(&target, &format!("入れ替え失敗: {e}")),
+    }
     unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    APPLY_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = std::fs::remove_file(&lock);
     if let Some(s) = stage {
         if s.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".knit-update-")) {
