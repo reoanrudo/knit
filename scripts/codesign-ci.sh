@@ -1,0 +1,69 @@
+#!/bin/bash
+# GitHub Actions 上で Mac 版にコード署名するための準備と後片付け。
+#
+#   bash scripts/codesign-ci.sh setup      証明書を一時キーチェーンへ読み込む
+#   bash scripts/codesign-ci.sh teardown   一時キーチェーンを検索順から外して消す
+#
+# Secrets:
+#   KNIT_CODESIGN_P12_BASE64  自己署名の証明書と秘密鍵の p12 を base64 した物
+#   KNIT_CODESIGN_PASSWORD    p12 のパスワード
+# 証明書の公開部分だけを scripts/codesign/Knit-Code-Signing.cer に置いてある
+# (信頼設定に使う。秘密鍵はリポジトリに入れない)。
+#
+# なぜ自己署名か: macOS のアクセシビリティ許可は「署名した証明書」に紐づいて保存
+# される。アドホック署名はビルドごとに別物扱いになるため、更新のたびに許可が
+# 外れていた。同じ証明書で署名し続ければ許可は維持される。Apple の証明書
+# (Developer ID / Apple Development)があれば package-mac.sh がそれを優先する。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+CERT=scripts/codesign/Knit-Code-Signing.cer
+NAME="Knit Code Signing"
+WORK="${RUNNER_TEMP:-/tmp}"
+KC="$WORK/knit-codesign.keychain-db"
+PATHFILE="$WORK/knit-codesign.keychain-path"
+
+case "${1:-}" in
+  setup)
+    if [ -z "${KNIT_CODESIGN_P12_BASE64:-}" ] || [ -z "${KNIT_CODESIGN_PASSWORD:-}" ]; then
+      # fork からのプルリクエスト等で Secrets が無いとき。呼び出し元が扱いを決める
+      echo '[codesign-ci] Secrets に KNIT_CODESIGN_P12_BASE64 / KNIT_CODESIGN_PASSWORD がありません' >&2
+      exit 3
+    fi
+    rm -f "$KC" "$PATHFILE"
+    KCPASS=$(openssl rand -hex 24)
+    security create-keychain -p "$KCPASS" "$KC"
+    security set-keychain-settings -lut 21600 "$KC"
+    security unlock-keychain -p "$KCPASS" "$KC"
+    P12="$WORK/knit-codesign.p12"
+    printf '%s' "$KNIT_CODESIGN_P12_BASE64" | base64 --decode > "$P12"
+    security import "$P12" -k "$KC" -P "$KNIT_CODESIGN_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+    rm -f "$P12"
+    # 自己署名の証明書は Apple が発行した物と違って既定で信頼されないため、
+    # 「コード署名」について信頼する設定を足す(一時キーチェーンの範囲)
+    security add-trusted-cert -r trustRoot -p codeSign -k "$KC" "$CERT"
+    # package-mac.sh が見つけられるよう、検索順の先頭に置く
+    security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+    if ! security find-identity -v -p codesigning | grep -q "\"$NAME\""; then
+      echo "[codesign-ci] $NAME を読み込めませんでした" >&2
+      exit 1
+    fi
+    echo "$KC" > "$PATHFILE"
+    echo "[codesign-ci] $NAME を一時キーチェーンへ読み込みました"
+    ;;
+  teardown)
+    [ -f "$PATHFILE" ] || exit 0
+    KC=$(cat "$PATHFILE")
+    # 検索順から外してから消す(空の検索順を渡さない)
+    REST=$(security list-keychains -d user | tr -d '"' | grep -v -x -F "$KC" || true)
+    # shellcheck disable=SC2086
+    [ -n "$REST" ] && security list-keychains -d user -s $REST
+    security delete-keychain "$KC" 2>/dev/null || true
+    rm -f "$PATHFILE"
+    echo "[codesign-ci] 一時キーチェーンを片付けました"
+    ;;
+  *)
+    echo 'usage: codesign-ci.sh setup|teardown' >&2
+    exit 2
+    ;;
+esac

@@ -1,8 +1,11 @@
 # タグ(v*)の push で両OSの配布 zip をビルドして GitHub Releases へ公開する。
 # ビルドは CI 上で公開コードから行われるため、配布物の再現性の担保になる
-# (署名なし OSS の標準形。Mac は ad-hoc 署名、Windows は未署名)。
-# 将来コード署名を導入する場合は各 package スクリプトの環境変数
-# (KNIT_SIGN_IDENTITY / KNIT_NOTARY_PROFILE 等)を Secrets へ登録する。
+# (署名なし OSS の標準形。Windows は未署名)。
+# Mac は自己署名の「Knit Code Signing」でコード署名する(証明書は Secrets の
+# KNIT_CODESIGN_P12_BASE64 / KNIT_CODESIGN_PASSWORD。読み込みは scripts/codesign-ci.sh)。
+# アクセシビリティ許可は署名した証明書に紐づくため、同じ証明書で署名し続ければ
+# 更新しても許可が維持される。Apple の Developer ID を使うときは各 package スクリプトの
+# 環境変数(KNIT_SIGN_IDENTITY / KNIT_NOTARY_PROFILE 等)を Secrets へ登録する。
 name: release
 on:
   push:
@@ -19,13 +22,27 @@ jobs:
       # テストを通っていないコミットにタグを打っても公開されないよう、
       # package(リリースビルド)より先にテストを回す
       - run: cargo test --locked --workspace --exclude knit-win
+      # 署名が変わる・抜けたリリースは利用者のアクセシビリティ許可を外すため、
+      # 証明書が読めなければ公開を止める(setup が失敗する)
+      - name: コード署名用の証明書を読み込む
+        env:
+          KNIT_CODESIGN_P12_BASE64: ${{ secrets.KNIT_CODESIGN_P12_BASE64 }}
+          KNIT_CODESIGN_PASSWORD: ${{ secrets.KNIT_CODESIGN_PASSWORD }}
+        run: bash scripts/codesign-ci.sh setup
       - run: bash scripts/package-mac.sh
+      - name: 安定した署名者で署名されていることを確認する
+        run: |
+          codesign --verify --deep --strict dist/Knit.app
+          codesign -dvv dist/Knit.app 2>&1 | grep 'Authority=Knit Code Signing'
       - uses: actions/upload-artifact@v4
         with:
           name: dist-macos
           path: |
             dist/Knit-*.zip
             dist/Knit-*.zip.sha256
+      - name: 一時キーチェーンを片付ける
+        if: always()
+        run: bash scripts/codesign-ci.sh teardown
   windows:
     # Windows 用も macos runner から x86_64-pc-windows-gnu へクロスビルドする
     # (ローカル開発と同一手法)。ring(snow の依存)の C 部分に mingw の

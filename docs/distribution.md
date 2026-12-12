@@ -18,17 +18,45 @@
 `THIRD_PARTY_NOTICES.txt` はリポジトリ直下の `THIRD_PARTY_NOTICES.md` をそのまま複製したもので、
 Mac 版は `.app/Contents/Resources/` と配布物直下の両方に置きます(`check-release.py` が存在を検査します)。
 
-**現状は開発候補版です。** 初回は自動検出したMacを選び、Macの画面の4桁の確認番号を選んで許可します(自動で見つからないときは6桁コード)。Macはアドホック署名、Windowsは未署名で、一般販売向けの初回導入と署名・更新経路は未完成です。
+**現状は開発候補版です。** 初回は自動検出したMacを選び、Macの画面の4桁の確認番号を選んで許可します(自動で見つからないときは6桁コード)。Mac は Apple の証明書ではない自己署名、Windows は未署名で、一般販売向けの初回導入と署名・更新経路は未完成です。
 Mac zip には README-Mac.txt(初回の開き方・権限・登録手順)が同梱されます。
 
-**署名と公証**: `package-mac.sh` は開発者証明書に対応済みです。環境変数
-`KNIT_SIGN_IDENTITY`(Developer ID Application の証明書名)がある場合は
-hardened runtime 付きで本署名し、`KNIT_NOTARY_PROFILE`(事前に
-`xcrun notarytool store-credentials` で登録したプロファイル)がある場合は
-公証を提出・承認後にステープルします。どちらも未設定の場合は従来どおり
-アドホック署名で動作します(他 Mac では初回に右クリック>開く が必要)。
-Windows のコード署名(SmartScreen 対応)には別途証明書の購入と Windows 側での
-署名作業が必要です。証明書の購入・契約は開発者の判断と準備が必要です。
+**署名と公証**: Mac 版はビルドごとに変わらない署名者で署名します。macOS のアクセシビリティ
+許可は「署名した証明書」に紐づいて保存されるためです。アドホック署名(ビルドごとに別物)だと
+更新のたびに許可が外れていました(v0.27.0 まで)。`package-mac.sh` はキーチェーンにある署名者を
+順に探します: `KNIT_SIGN_IDENTITY` → Developer ID Application → Apple Development →
+自己署名の「Knit Code Signing」。どれも無いときはアドホック署名に戻ります。
+
+- **「Knit Code Signing」(現在の運用)**: 自己署名の証明書。公開部分は
+  `scripts/codesign/Knit-Code-Signing.cer` に置いてあります。秘密鍵は開発 Mac のログイン
+  キーチェーンにあり、バックアップ(p12 とパスワード)は `~/.config/knit/apple-dev/` に、
+  CI 用は GitHub の Secrets(`KNIT_CODESIGN_P12_BASE64` / `KNIT_CODESIGN_PASSWORD`)に
+  あります。CI では `scripts/codesign-ci.sh setup` が一時キーチェーンへ読み込み、終わると
+  `teardown` で消します。Apple の証明書ではないため、他 Mac では初回に右クリック>開く が
+  必要なのは従来どおりです。
+- **Developer ID と公証(任意)**: `KNIT_SIGN_IDENTITY` と `KNIT_NOTARY_PROFILE`(事前に
+  `xcrun notarytool store-credentials` で登録)を指定すると hardened runtime 付きで本署名し、
+  公証を提出・承認後にステープルします。署名する証明書が変わると利用者のアクセシビリティ許可は
+  1 回だけ外れるため、乗り換えるときは更新情報で案内してください。
+- Windows のコード署名(SmartScreen 対応)には別途証明書の購入と Windows 側での署名作業が
+  必要です。証明書の購入・契約は開発者の判断と準備が必要です。
+
+証明書を作り直す手順(失効・紛失時。署名者が変わるため全利用者の許可が 1 回外れます)。
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 -keyout knit-codesign.key \
+  -out knit-codesign.cer -subj "/CN=Knit Code Signing/O=Knit/C=JP" \
+  -addext "basicConstraints=critical,CA:FALSE" -addext "keyUsage=critical,digitalSignature" \
+  -addext "extendedKeyUsage=critical,codeSigning"
+openssl pkcs12 -export -legacy -inkey knit-codesign.key -in knit-codesign.cer \
+  -name "Knit Code Signing" -out knit-codesign.p12 -passout pass:<パスワード>
+security import knit-codesign.p12 -k ~/Library/Keychains/login.keychain-db -P <パスワード> -T /usr/bin/codesign
+security add-trusted-cert -r trustRoot -p codeSign -k ~/Library/Keychains/login.keychain-db knit-codesign.cer
+```
+
+`-addext` は OpenSSL 3 以降です(LibreSSL では設定ファイルで拡張を指定する)。
+`-legacy` がないと macOS の `security import` が読めません。公開部分(.cer)を
+`scripts/codesign/` へ置き、p12 を base64 した物とパスワードを Secrets へ登録します。
 
 商品化の完了条件は [商品化計画](product-readiness.md) を参照してください。
 

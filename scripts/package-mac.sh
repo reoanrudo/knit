@@ -29,19 +29,27 @@ app = pathlib.Path(sys.argv[1]); version = sys.argv[2]
 with (app / 'Contents/Info.plist').open('wb') as f:
     plistlib.dump(dict(CFBundleName='Knit', CFBundleDisplayName='Knit', CFBundleIdentifier='local.knit', CFBundleExecutable='Knit', CFBundlePackageType='APPL', CFBundleShortVersionString=version, CFBundleVersion=version, CFBundleIconFile='AppIcon', LSUIElement=True, NSHighResolutionCapable=True, NSSupportsAutomaticTermination=False, NSSupportsSuddenTermination=False), f)
 PY
-# 署名: KNIT_SIGN_IDENTITY(または KNIT_SIGN_IDENTITY 未設定でも、
-# キーチェーンに Apple Development / Developer ID 証明書があれば自動で使う)。
+# 署名: KNIT_SIGN_IDENTITY(または KNIT_SIGN_IDENTITY 未設定でも、キーチェーンに
+# 使える署名者があれば自動で使う。優先順: Developer ID Application → Apple Development
+# → 自己署名の「Knit Code Signing」)。
 # 安定した署名者で署名すると、アプリを更新しても macOS のアクセシビリティ
 # 許可が維持される(アドホック署名は毎回別物扱いになり再許可が必要だった)。
+# 「Knit Code Signing」は Apple の証明書が無いときの代替。証明書の公開部分は
+# scripts/codesign/ に、秘密鍵はこの Mac のキーチェーンと GitHub の Secrets に置く
+# (CI での読み込みは scripts/codesign-ci.sh)。
 # 公証(KNIT_NOTARY_PROFILE)は Developer ID 署名時にだけ提出する
 SIGN_IDENTITY="${KNIT_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+    SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
+fi
 if [ -z "$SIGN_IDENTITY" ]; then
     SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
         | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -1)
 fi
 if [ -z "$SIGN_IDENTITY" ]; then
     SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
-        | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)
+        | sed -n 's/.*"\(Knit Code Signing\)".*/\1/p' | head -1)
 fi
 NOTARY_PROFILE="${KNIT_NOTARY_PROFILE:-}"
 if [ -n "$SIGN_IDENTITY" ]; then

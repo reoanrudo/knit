@@ -47,3 +47,35 @@ jobs:
           targets: x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked -p knit-win --target x86_64-pc-windows-gnu
+  mac-package:
+    # 配布物と同じ手順で Mac 版を作り、コード署名が通ることを確かめる。
+    # macOS のアクセシビリティ許可は「署名した証明書」に紐づくため、署名が
+    # 抜けた・変わったリリースは利用者の許可を外してしまう。タグを打って
+    # 初めて気づかないように、push ごとに同じ手順を通す
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    env:
+      # fork からのプルリクエストでは Secrets が無い。そのときは署名の検証を飛ばす
+      HAS_CODESIGN: ${{ secrets.KNIT_CODESIGN_P12_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: コード署名用の証明書を読み込む
+        if: env.HAS_CODESIGN == 'true'
+        env:
+          KNIT_CODESIGN_P12_BASE64: ${{ secrets.KNIT_CODESIGN_P12_BASE64 }}
+          KNIT_CODESIGN_PASSWORD: ${{ secrets.KNIT_CODESIGN_PASSWORD }}
+        run: bash scripts/codesign-ci.sh setup
+      - run: bash scripts/package-mac.sh
+      - name: 安定した署名者で署名されていることを確認する
+        if: env.HAS_CODESIGN == 'true'
+        run: |
+          codesign --verify --deep --strict dist/Knit.app
+          codesign -dvv dist/Knit.app 2>&1 | grep 'Authority=Knit Code Signing'
+          # 署名の要求は証明書に紐づく(ビルドごとに変わる cdhash ではない)こと
+          codesign -d -r- dist/Knit.app 2>&1 | grep -E 'designated => identifier "local.knit" and certificate'
+      - name: 一時キーチェーンを片付ける
+        if: always() && env.HAS_CODESIGN == 'true'
+        run: bash scripts/codesign-ci.sh teardown
