@@ -39,9 +39,14 @@ case "${1:-}" in
     printf '%s' "$KNIT_CODESIGN_P12_BASE64" | base64 --decode > "$P12"
     security import "$P12" -k "$KC" -P "$KNIT_CODESIGN_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
     rm -f "$P12"
-    # 自己署名の証明書は Apple が発行した物と違って既定で信頼されないため、
-    # 「コード署名」について信頼する設定を足す(一時キーチェーンの範囲)
-    security add-trusted-cert -r trustRoot -p codeSign -k "$KC" "$CERT"
+    # 秘密鍵の利用を codesign に許可する。これが無いと、署名のたびに
+    # 「codesign が鍵を使おうとしています」の確認待ちになり、画面の無い CI では
+    # そのまま止まる(実際に一度止まった)
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPASS" "$KC" >/dev/null
+    # add-trusted-cert は使わない: 画面の無いランナーでは承認待ちで止まる。
+    # 署名だけなら鍵と証明書が同じキーチェーンにあれば足りる(手元で確認済み)。
+    # $CERT は必要なときの参照用に残す(検証は codesign --verify で行う)
+    : "$CERT"
     # package-mac.sh が見つけられるよう、検索順の先頭に置く
     security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
     if ! security find-identity -v -p codesigning | grep -q "\"$NAME\""; then

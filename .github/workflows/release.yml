@@ -13,6 +13,8 @@ on:
 jobs:
   macos:
     runs-on: macos-latest
+    # 署名の準備で止まったまま公開が止まらないよう上限を置く
+    timeout-minutes: 45
     # ビルドは読み取りだけで足りる。書き込み権限は publish にだけ与える
     permissions:
       contents: read
