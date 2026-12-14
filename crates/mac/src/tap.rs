@@ -2078,6 +2078,29 @@ pub(crate) unsafe extern "C" fn tap_callback(
             && !HOTKEY_ONLY.load(Ordering::Relaxed) // hotkey モードでは境界切替しない(ロック)
             && now_ms() >= EDGE_GUARD_UNTIL_MS.load(Ordering::Relaxed)
         {
+            // 接続がこのネットワークの外(Tailscale など)を通っているときは境界を越えない。
+            // 同じ Wi-Fi にいないのにカーソルが相手の画面へ移ると、手元の Mac の操作を
+            // 失ったように見える(2026-12-14 の利用者報告)。移したいときは F13・
+            // メニューの「切り替え」で明示的に行う
+            if crate::conn::active_peer_is_remote() {
+                static EDGE_REMOTE_NOTICE_MS: AtomicU64 = AtomicU64::new(0);
+                static EDGE_REMOTE_LOG_MS: AtomicU64 = AtomicU64::new(0);
+                let now = now_ms();
+                // ログは1分に1回、案内は2分に1回(端に触れるたびに出さない)
+                if now.saturating_sub(EDGE_REMOTE_LOG_MS.swap(now, Ordering::Relaxed)) >= 60_000 {
+                    eprintln!(
+                        "[edge] 接続がこのネットワークの外(Tailscale 等)のため境界越えをしません。切り替えは F13 かメニューで"
+                    );
+                }
+                if now.saturating_sub(EDGE_REMOTE_NOTICE_MS.swap(now, Ordering::Relaxed)) >= 120_000
+                {
+                    notify(
+                        "Knit",
+                        "同じネットワークにいないため、画面の端では切り替えません(F13かメニューで切り替えられます)",
+                    );
+                }
+                return event;
+            }
             {
                 // delta 積算でカーソル位置を追跡(Deskflow の m_xCursor 方式)。
                 // 32イベントに1回ライブ位置へ同期しドリフトを補正する

@@ -155,6 +155,36 @@ pub(crate) fn active_peer_is_android_app() -> bool {
     peers.get(act).is_some_and(|p| p.id.starts_with("android-app-"))
 }
 
+/// その相手が「このネットワークの外」か(Tailscale など)。
+/// LAN・有線直結(プライベート/リンクローカル/ループバック)は false。
+/// カーソルを奪う境界越えは、同じネットワークにいるときだけ行う
+pub(crate) fn peer_is_remote(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => !(v4.is_private() || v4.is_link_local() || v4.is_loopback()),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // Tailscale の IPv6 は ULA(fd7a:115c:a1e0::/48)なので、ULA を丸ごと
+            // 「同じネットワーク」と扱うと Tailscale 経由がすり抜ける
+            let tailscale_v6 = s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0;
+            !(!tailscale_v6
+                && (v6.is_loopback()
+                    || (s[0] & 0xfe00) == 0xfc00
+                    || (s[0] & 0xffc0) == 0xfe80
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_private() || v4.is_link_local() || v4.is_loopback())))
+        }
+    }
+}
+
+/// アクティブな接続先がこのネットワークの外(Tailscale 経由など)か
+pub(crate) fn active_peer_is_remote() -> bool {
+    let peers = PEERS.lock().unwrap_or_else(|e| e.into_inner());
+    let act = *ACTIVE_PEER.lock().unwrap_or_else(|e| e.into_inner());
+    peers.get(act).is_some_and(|p| peer_is_remote(p.ip))
+}
+
 pub(crate) fn active_peer_is_android() -> bool {
     let peers = PEERS.lock().unwrap_or_else(|e| e.into_inner());
     let act = *ACTIVE_PEER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1157,5 +1187,26 @@ mod tests {
             bulk_defer_clear_action(5, 6, 10_060_000, 10_060_000, true),
             BulkDeferAction::Stale
         );
+    }
+
+    /// 「同じネットワーク」の判定: LAN・直結は local、Tailscale と公開 IP は remote。
+    /// 境界越えを同じネットワークのときだけに絞るための土台(2026-12-14)
+    #[test]
+    fn peer_is_remote_only_for_off_lan_addresses() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for lan in ["192.168.1.20", "10.0.0.5", "172.16.4.4", "169.254.10.2", "127.0.0.1"] {
+            assert!(!peer_is_remote(ip(lan)), "{lan} は同じネットワーク");
+        }
+        for ts in ["100.96.112.53", "100.84.214.87", "100.64.0.1", "100.127.255.254"] {
+            assert!(peer_is_remote(ip(ts)), "{ts} は LAN の外(Tailscale)");
+        }
+        assert!(peer_is_remote(ip("203.0.113.9")), "公開 IPv4 は外");
+        // Tailscale の IPv6(ULA)は外。それ以外の ULA・リンクローカル・ループバックは内
+        assert!(peer_is_remote(ip("fd7a:115c:a1e0::1")), "Tailscale の IPv6 は外");
+        assert!(!peer_is_remote(ip("fd00::1")), "通常の ULA は内");
+        assert!(!peer_is_remote(ip("fe80::1")));
+        assert!(!peer_is_remote(ip("::1")));
+        assert!(peer_is_remote(ip("2001:db8::1")), "公開 IPv6 は外");
     }
 }
